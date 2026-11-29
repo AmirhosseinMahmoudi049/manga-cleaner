@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.onnx
+*.pt
+*.pth
+.DS_Store
+*.log

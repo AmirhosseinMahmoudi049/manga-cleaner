@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; padding: 0; background: transparent; font-family: sans-serif; user-select: none; }
+  .toolbar { display: flex; gap: 10px; margin-bottom: 8px; align-items: center; }
+  .btn {
+    padding: 6px 14px; border: none; border-radius: 6px; cursor: pointer;
+    font-weight: 600; font-size: 13px; color: #fff;
+  }
+  .btn-clear { background: #dc2626; }
+  .btn-undo { background: #4b5563; }
+  .btn-apply { background: #16a34a; }
+  .canvas-wrap { position: relative; display: inline-block; border: 2px solid #334155; border-radius: 6px; overflow: hidden; }
+  canvas { display: block; cursor: crosshair; }
+</style>
+</head>
+<body>
+<div class="toolbar">
+  <button class="btn btn-apply" onclick="sendMask()">✅ ثبت خط‌کشی (برای ترمیم)</button>
+  <button class="btn btn-undo" onclick="undoLast()">↩️ برگشت</button>
+  <button class="btn btn-clear" onclick="clearMask()">🗑️ پاک کردن خط‌ها</button>
+</div>
+<div class="canvas-wrap" id="wrap">
+  <canvas id="bgCanvas"></canvas>
+  <canvas id="drawCanvas" style="position:absolute; top:0; left:0;"></canvas>
+</div>
+
+<script>
+  const bgCanvas = document.getElementById('bgCanvas');
+  const drawCanvas = document.getElementById('drawCanvas');
+  const bgCtx = bgCanvas.getContext('2d');
+  const drawCtx = drawCanvas.getContext('2d');
+
+  let brushSize = 25;
+  let drawing = false;
+  let history = [];
+  let currentImgB64 = "";
+
+  function sendMessage(type, data) {
+    window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data), "*");
+  }
+
+  function setFrameHeight() {
+    sendMessage("streamlit:setFrameHeight", { height: document.body.scrollHeight + 16 });
+  }
+
+  function saveState() {
+    history.push(drawCanvas.toDataURL());
+    if (history.length > 20) history.shift();
+  }
+
+  function undoLast() {
+    if (history.length > 0) {
+      const prev = new Image();
+      prev.onload = () => {
+        drawCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
+        drawCtx.drawImage(prev, 0, 0);
+      };
+      prev.src = history.pop();
+    }
+  }
+
+  function clearMask() {
+    saveState();
+    drawCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
+  }
+
+  function sendMask() {
+    const maskData = drawCanvas.toDataURL("image/png");
+    sendMessage("streamlit:setComponentValue", { value: maskData });
+  }
+
+  function getPos(e) {
+    const rect = drawCanvas.getBoundingClientRect();
+    const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+    const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+    return {
+      x: (clientX - rect.left) * (drawCanvas.width / rect.width),
+      y: (clientY - rect.top) * (drawCanvas.height / rect.height)
+    };
+  }
+
+  drawCanvas.addEventListener('mousedown', (e) => {
+    saveState();
+    drawing = true;
+    const pos = getPos(e);
+    drawCtx.beginPath();
+    drawCtx.moveTo(pos.x, pos.y);
+  });
+
+  drawCanvas.addEventListener('mousemove', (e) => {
+    if (!drawing) return;
+    const pos = getPos(e);
+    drawCtx.lineTo(pos.x, pos.y);
+    drawCtx.strokeStyle = 'rgba(255, 0, 60, 0.75)';
+    drawCtx.lineWidth = brushSize;
+    drawCtx.lineCap = 'round';
+    drawCtx.lineJoin = 'round';
+    drawCtx.stroke();
+  });
+
+  window.addEventListener('mouseup', () => { drawing = false; });
+
+  window.addEventListener("message", (event) => {
+    if (event.data.type === "streamlit:render") {
+      const args = event.data.args;
+      brushSize = args.brush_size || 25;
+      if (args.image_b64 && args.image_b64 !== currentImgB64) {
+        currentImgB64 = args.image_b64;
+        const img = new Image();
+        img.onload = () => {
+          const maxDisplayW = 720;
+          const scale = img.width > maxDisplayW ? maxDisplayW / img.width : 1;
+          const w = Math.round(img.width * scale);
+          const h = Math.round(img.height * scale);
+          bgCanvas.width = w; bgCanvas.height = h;
+          drawCanvas.width = w; drawCanvas.height = h;
+          bgCtx.drawImage(img, 0, 0, w, h);
+          drawCtx.clearRect(0, 0, w, h);
+          history = [];
+          setFrameHeight();
+        };
+        img.src = "data:image/jpeg;base64," + args.image_b64;
+      } else {
+        setFrameHeight();
+      }
+    }
+  });
+
+  sendMessage("streamlit:componentReady", { apiVersion: 1 });
+</script>
+</body>
+</html>
