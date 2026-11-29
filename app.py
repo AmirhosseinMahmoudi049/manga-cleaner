@@ -163,37 +163,48 @@ def inpaint_with_mask(img_bgr: np.ndarray, mask_gray: np.ndarray, pad_size: int 
 
     return clean_img
 
-# 5. Smart Sliced Detection (Supports Ultra-Long Webtoon Strips)
-def detect_text_smart(img_bgr, det_thresh=0.20, slice_h=1200, overlap=200):
+# 5. Smart Sliced Detection (Supports Ultra-Long Webtoon Strips + Block Filtering)
+def _detect_slice_mask(slice_bgr, det_thresh=0.25, blk_conf_thresh=0.35):
+    sh, sw = slice_bgr.shape[:2]
+    det_input = cv2.resize(slice_bgr, (1024, 1024)).astype(np.float32) / 255.0
+    det_input = np.transpose(det_input, (2, 0, 1))[np.newaxis, ...]
+    blk, seg, _ = sess_det.run(None, {'images': det_input})
+
+    preds = blk[0]
+    valid = preds[preds[:, 4] > blk_conf_thresh]
+
+    blk_mask = np.zeros((1024, 1024), dtype=np.uint8)
+    for box in valid:
+        cx, cy, bw, bh = box[:4]
+        x1 = max(0, int(cx - bw / 2) - 15)
+        y1 = max(0, int(cy - bh / 2) - 15)
+        x2 = min(1024, int(cx + bw / 2) + 15)
+        y2 = min(1024, int(cy + bh / 2) + 15)
+        cv2.rectangle(blk_mask, (x1, y1), (x2, y2), 255, -1)
+
+    seg_bin = (seg[0, 0] > det_thresh).astype(np.uint8) * 255
+    combined = cv2.bitwise_and(seg_bin, blk_mask)
+    return cv2.resize(combined, (sw, sh), interpolation=cv2.INTER_NEAREST)
+
+def detect_text_smart(img_bgr, det_thresh=0.25, blk_conf_thresh=0.35, slice_h=1200, overlap=200):
     h, w = img_bgr.shape[:2]
     if h <= 1600:
-        det_input = cv2.resize(img_bgr, (1024, 1024)).astype(np.float32) / 255.0
-        det_input = np.transpose(det_input, (2, 0, 1))[np.newaxis, ...]
-        _, seg, _ = sess_det.run(None, {'images': det_input})
-        return cv2.resize((seg[0, 0] > det_thresh).astype(np.uint8) * 255, (w, h), interpolation=cv2.INTER_NEAREST)
+        return _detect_slice_mask(img_bgr, det_thresh=det_thresh, blk_conf_thresh=blk_conf_thresh)
 
     full_mask = np.zeros((h, w), dtype=np.uint8)
     y = 0
     while y < h:
         y_end = min(h, y + slice_h)
-        slice_img = img_bgr[y:y_end, :]
-        sh, sw = slice_img.shape[:2]
-        
-        det_input = cv2.resize(slice_img, (1024, 1024)).astype(np.float32) / 255.0
-        det_input = np.transpose(det_input, (2, 0, 1))[np.newaxis, ...]
-        _, seg, _ = sess_det.run(None, {'images': det_input})
-        
-        slice_mask = cv2.resize((seg[0, 0] > det_thresh).astype(np.uint8) * 255, (sw, sh), interpolation=cv2.INTER_NEAREST)
+        slice_mask = _detect_slice_mask(img_bgr[y:y_end, :], det_thresh=det_thresh, blk_conf_thresh=blk_conf_thresh)
         full_mask[y:y_end, :] = np.maximum(full_mask[y:y_end, :], slice_mask)
-        
         if y_end == h:
             break
         y += slice_h - overlap
         
     return full_mask
 
-def clean_image(img_bgr, det_thresh=0.20, dilation_size=35, pad_size=90, progress_callback=None):
-    raw_mask = detect_text_smart(img_bgr, det_thresh=det_thresh)
+def clean_image(img_bgr, det_thresh=0.25, dilation_size=15, pad_size=80, blk_conf_thresh=0.35, progress_callback=None):
+    raw_mask = detect_text_smart(img_bgr, det_thresh=det_thresh, blk_conf_thresh=blk_conf_thresh)
     if np.count_nonzero(raw_mask) == 0:
         return img_bgr, raw_mask
         
@@ -220,14 +231,14 @@ with st.sidebar:
     )
     
     if preset.startswith("⚡"):
-        default_thresh, default_dilation, default_pad = 0.20, 35, 90
+        default_thresh, default_dilation, default_pad = 0.25, 15, 80
     elif preset.startswith("🫧"):
-        default_thresh, default_dilation, default_pad = 0.25, 25, 70
+        default_thresh, default_dilation, default_pad = 0.30, 11, 60
     else:
-        default_thresh, default_dilation, default_pad = 0.15, 45, 110
+        default_thresh, default_dilation, default_pad = 0.20, 29, 100
 
     with st.expander("⚙️ تنظیمات تخصصی (دستی)", expanded=False):
-        dilation = st.slider("گستردگی پوشش هاله متن (Dilation)", 15, 65, default_dilation, 2)
+        dilation = st.slider("گستردگی پوشش هاله متن (Dilation)", 9, 55, default_dilation, 2)
         thresh = st.slider("حساسیت تشخیص متن (Threshold)", 0.10, 0.60, default_thresh, 0.05)
         context_pad = st.slider("حاشیه بافت پس‌زمینه (Context Pad)", 60, 160, default_pad, 10)
 
