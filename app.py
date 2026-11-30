@@ -6,10 +6,11 @@ import os
 import io
 import base64
 import zipfile
+from PIL import Image
 import pytoshop
 from pytoshop.user import nested_layers
 from rapidocr_onnxruntime import RapidOCR
-from brush_component import st_rect_canvas
+from brush_component import st_editor_canvas
 
 # 1. Page Configuration
 st.set_page_config(
@@ -72,7 +73,7 @@ def load_models():
 
 sess_det, sess_lama, ocr_engine, active_provider = load_models()
 
-# 3. Layered PSD Export Helper
+# 3. Helpers: PSD & Transparent Red Mask PNG Encoding
 def create_layered_psd_bytes(orig_bgr: np.ndarray, clean_bgr: np.ndarray) -> bytes:
     h, w = orig_bgr.shape[:2]
     orig_rgb = cv2.cvtColor(orig_bgr, cv2.COLOR_BGR2RGB)
@@ -103,6 +104,24 @@ def create_layered_psd_bytes(orig_bgr: np.ndarray, clean_bgr: np.ndarray) -> byt
     psd.write(buf)
     return buf.getvalue()
 
+def encode_mask_overlay_b64(mask_gray: np.ndarray) -> str:
+    h, w = mask_gray.shape[:2]
+    max_w = 760
+    if w > max_w:
+        scale = max_w / w
+        mask_small = cv2.resize(mask_gray, (max_w, max(1, int(h * scale))), interpolation=cv2.INTER_NEAREST)
+    else:
+        mask_small = mask_gray
+
+    sh, sw = mask_small.shape[:2]
+    rgba = np.zeros((sh, sw, 4), dtype=np.uint8)
+    on = mask_small > 10
+    rgba[on] = [239, 68, 68, 180]  # Semi-transparent red RGBA
+    pil_img = Image.fromarray(rgba, mode="RGBA")
+    buf = io.BytesIO()
+    pil_img.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("utf-8")
+
 # 4. High-Precision LaMa Inference (1:1 Native 512x512 Windowing + Soft Feathered Blending + 2-Pass)
 def _run_lama_512(crop_bgr: np.ndarray, mask_bin: np.ndarray) -> np.ndarray:
     rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
@@ -116,21 +135,13 @@ def _inpaint_single_box(img_bgr: np.ndarray, mask_gray: np.ndarray, x: int, y: i
     h, w = img_bgr.shape[:2]
     cx, cy = x + bw // 2, y + bh // 2
 
-    # Native 1:1 512x512 window if box fits comfortably inside 420x420 (Zero Blur!)
     if bw <= 420 and bh <= 420:
-        x1 = cx - 256
-        y1 = cy - 256
-        x2 = x1 + 512
-        y2 = y1 + 512
+        x1, y1 = cx - 256, cy - 256
+        x2, y2 = x1 + 512, y1 + 512
 
-        # Compute reflection padding if window crosses image boundaries
-        pad_l = max(0, -x1)
-        pad_t = max(0, -y1)
-        pad_r = max(0, x2 - w)
-        pad_b = max(0, y2 - h)
-
-        sx1, sy1 = max(0, x1), max(0, y1)
-        sx2, sy2 = min(w, x2), min(h, y2)
+        pad_l, pad_t = max(0, -x1), max(0, -y1)
+        pad_r, pad_b = max(0, x2 - w), max(0, y2 - h)
+        sx1, sy1, sx2, sy2 = max(0, x1), max(0, y1), min(w, x2), min(h, y2)
 
         patch_img = img_bgr[sy1:sy2, sx1:sx2]
         patch_msk = mask_gray[sy1:sy2, sx1:sx2]
@@ -141,14 +152,11 @@ def _inpaint_single_box(img_bgr: np.ndarray, mask_gray: np.ndarray, x: int, y: i
 
         out_512 = _run_lama_512(patch_img, patch_msk)
         if high_precision:
-            # Pass 2 refinement on inner repaired result for smoother textures
             out_512 = _run_lama_512(out_512, patch_msk)
 
-        # Extract valid region back (without reflection borders)
         valid_out = out_512[pad_t:512 - pad_b, pad_l:512 - pad_r]
         valid_msk = mask_gray[sy1:sy2, sx1:sx2]
 
-        # Soft 3px feathered edge blend for zero seam lines
         alpha = cv2.GaussianBlur(valid_msk.astype(np.float32) / 255.0, (5, 5), 0)[..., np.newaxis]
         alpha = np.where(valid_msk[..., np.newaxis] > 0, np.clip(alpha * 1.4, 0.0, 1.0), 0.0)
 
@@ -157,7 +165,6 @@ def _inpaint_single_box(img_bgr: np.ndarray, mask_gray: np.ndarray, x: int, y: i
         img_bgr[sy1:sy2, sx1:sx2] = np.clip(blended, 0, 255).astype(np.uint8)
         return img_bgr
 
-    # For huge regions (> 420px): minimal context padding + Lanczos/Cubic + 2-Pass
     pad = max(int(max(bw, bh) * 0.25), 64)
     x1, y1 = max(0, x - pad), max(0, y - pad)
     x2, y2 = min(w, x + bw + pad), min(h, y + bh + pad)
@@ -191,7 +198,7 @@ def inpaint_with_mask(img_bgr: np.ndarray, mask_gray: np.ndarray, high_precision
     contours, _ = cv2.findContours(merged, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
     clean_img = img_bgr.copy()
-    valid_contours = [c for c in contours if cv2.boundingRect(c)[2] * cv2.boundingRect(c)[3] >= 40]
+    valid_contours = [c for c in contours if cv2.boundingRect(c)[2] * cv2.boundingRect(c)[3] >= 30]
     total_blocks = len(valid_contours)
 
     for i, cnt in enumerate(valid_contours):
@@ -202,83 +209,152 @@ def inpaint_with_mask(img_bgr: np.ndarray, mask_gray: np.ndarray, high_precision
 
     return clean_img
 
-def inpaint_rects_directly(img_bgr: np.ndarray, rects_norm: list, high_precision: bool = True) -> np.ndarray:
+# 5. Smart Extraction Inside User-Drawn Rectangles (Text & SFX Stroke Extraction)
+def extract_text_mask_in_rects(img_bgr: np.ndarray, rects_norm: list, dilation_px: int = 9) -> np.ndarray:
     h, w = img_bgr.shape[:2]
-    clean_img = img_bgr.copy()
-    mask_full = np.zeros((h, w), dtype=np.uint8)
+    full_mask = np.zeros((h, w), dtype=np.uint8)
 
     for r in rects_norm:
         rx = max(0, int(r["x"] * w))
         ry = max(0, int(r["y"] * h))
         rw = max(1, int(r["w"] * w))
         rh = max(1, int(r["h"] * h))
-        cv2.rectangle(mask_full, (rx, ry), (min(w, rx + rw), min(h, ry + rh)), 255, -1)
+        x2, y2 = min(w, rx + rw), min(h, ry + rh)
 
-    for r in rects_norm:
-        rx = max(0, int(r["x"] * w))
-        ry = max(0, int(r["y"] * h))
-        rw = max(1, int(r["w"] * w))
-        rh = max(1, int(r["h"] * h))
-        clean_img = _inpaint_single_box(clean_img, mask_full, rx, ry, rw, rh, high_precision=high_precision)
+        # Pad context for AI detector
+        pad = 64
+        cx1, cy1 = max(0, rx - pad), max(0, ry - pad)
+        cx2, cy2 = min(w, x2 + pad), min(h, y2 + pad)
+        crop = img_bgr[cy1:cy2, cx1:cx2]
+        ch, cw = crop.shape[:2]
 
-    return clean_img
+        # 1. Comic-Text-Detector (high recall since user explicitly boxed text/SFX)
+        det_inp = cv2.resize(crop, (1024, 1024)).astype(np.float32) / 255.0
+        det_inp = np.transpose(det_inp, (2, 0, 1))[np.newaxis, ...]
+        _, seg, _ = sess_det.run(None, {'images': det_inp})
+        seg_mask = cv2.resize((seg[0, 0] > 0.14).astype(np.uint8) * 255, (cw, ch), interpolation=cv2.INTER_NEAREST)
 
-# 5. Dual-Engine Auto Detection (Comic-Text-Detector + RapidOCR + Smart Slicing)
-def _detect_slice_mask(slice_bgr, det_thresh=0.25, blk_conf_thresh=0.22):
+        # 2. RapidOCR inside crop
+        ocr_mask = np.zeros((ch, cw), dtype=np.uint8)
+        ocr_res, _ = ocr_engine(crop)
+        if ocr_res:
+            for box, txt, score in ocr_res:
+                if score >= 0.45 and len(txt.strip()) >= 1:
+                    cv2.fillPoly(ocr_mask, [np.array(box, dtype=np.int32)], 255)
+
+        combined = cv2.bitwise_or(seg_mask, ocr_mask)
+
+        # 3. Dark ink extraction if box contains white bubble/SFX region (catches 'BANG BANG' & '......')
+        roi = img_bgr[ry:y2, rx:x2]
+        roi_gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        if np.mean(roi_gray > 220) > 0.30:
+            dark_ink = (roi_gray < 85).astype(np.uint8) * 255
+            # Keep ink components that don't span the entire outer border
+            n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(dark_ink)
+            ink_clean = np.zeros_like(dark_ink)
+            for l in range(1, n_lbl):
+                area = stats[l, cv2.CC_STAT_AREA]
+                if area >= 6:
+                    ink_clean[lbls == l] = 255
+            combined[ry - cy1:y2 - cy1, rx - cx1:x2 - cx1] = cv2.bitwise_or(
+                combined[ry - cy1:y2 - cy1, rx - cx1:x2 - cx1],
+                ink_clean
+            )
+
+        # Restrict strictly inside user's drawn rectangle!
+        box_local_mask = combined[ry - cy1:y2 - cy1, rx - cx1:x2 - cx1]
+        full_mask[ry:y2, rx:x2] = np.maximum(full_mask[ry:y2, rx:x2], box_local_mask)
+
+    if dilation_px > 1 and np.count_nonzero(full_mask) > 0:
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilation_px, dilation_px))
+        full_mask = cv2.dilate(full_mask, k, iterations=1)
+
+    return full_mask
+
+# 6. Auto Detection (Dual-Engine + White Speech Bubble Interior + Optional SFX Mode)
+def _detect_white_bubbles_text(slice_bgr: np.ndarray) -> np.ndarray:
+    sh, sw = slice_bgr.shape[:2]
+    gray = cv2.cvtColor(slice_bgr, cv2.COLOR_BGR2GRAY)
+    white = (gray > 238).astype(np.uint8) * 255
+
+    # Close small dark dots ('......') inside white bubbles so the whole bubble becomes solid
+    closed = cv2.morphologyEx(white, cv2.MORPH_CLOSE, np.ones((19, 19), np.uint8))
+    n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(closed)
+
+    safe_interior = np.zeros((sh, sw), dtype=np.uint8)
+    for l in range(1, n_lbl):
+        area = stats[l, cv2.CC_STAT_AREA]
+        bw, bh = stats[l, cv2.CC_STAT_WIDTH], stats[l, cv2.CC_STAT_HEIGHT]
+        # Skip tiny noise and giant white page margins
+        if 1500 <= area <= (sh * sw * 0.45) and bw < sw * 0.95:
+            safe_interior[lbls == l] = 255
+
+    # Erode inward by 9px so we NEVER touch black bubble borders or panel lines
+    safe_interior = cv2.erode(safe_interior, np.ones((15, 15), np.uint8))
+    dark_text = (gray < 95).astype(np.uint8) * 255
+    return cv2.bitwise_and(dark_text, safe_interior)
+
+def _detect_slice_mask(slice_bgr, det_thresh=0.25, blk_conf_thresh=0.22, include_sfx=False):
     sh, sw = slice_bgr.shape[:2]
     det_input = cv2.resize(slice_bgr, (1024, 1024)).astype(np.float32) / 255.0
     det_input = np.transpose(det_input, (2, 0, 1))[np.newaxis, ...]
-    blk, seg, _ = sess_det.run(None, {'images': det_input})
+    blk, seg, det = sess_det.run(None, {'images': det_input})
 
+    eff_blk_thresh = 0.14 if include_sfx else blk_conf_thresh
     preds = blk[0]
-    valid = preds[preds[:, 4] > blk_conf_thresh]
+    valid = preds[preds[:, 4] > eff_blk_thresh]
 
     blk_mask = np.zeros((1024, 1024), dtype=np.uint8)
     for box in valid:
         cx, cy, bw, bh = box[:4]
-        x1 = max(0, int(cx - bw / 2) - 12)
-        y1 = max(0, int(cy - bh / 2) - 12)
-        x2 = min(1024, int(cx + bw / 2) + 12)
-        y2 = min(1024, int(cy + bh / 2) + 12)
+        x1, y1 = max(0, int(cx - bw / 2) - 12), max(0, int(cy - bh / 2) - 12)
+        x2, y2 = min(1024, int(cx + bw / 2) + 12), min(1024, int(cy + bh / 2) + 12)
         cv2.rectangle(blk_mask, (x1, y1), (x2, y2), 255, -1)
 
     seg_bin = (seg[0, 0] > det_thresh).astype(np.uint8) * 255
     mask_ctd = cv2.bitwise_and(seg_bin, blk_mask)
+
+    if include_sfx:
+        # Include DBNet text-line confirmed regions for hand-drawn SFX
+        seg_sfx = (seg[0, 0] > 0.30).astype(np.uint8) * 255
+        det_line = cv2.dilate((det[0, 0] > 0.18).astype(np.uint8) * 255, np.ones((15, 15), np.uint8))
+        sfx_mask = cv2.bitwise_and(seg_sfx, det_line)
+        n_l, lbls, stats, _ = cv2.connectedComponentsWithStats(sfx_mask)
+        for l in range(1, n_l):
+            if stats[l, cv2.CC_STAT_AREA] >= 100:
+                mask_ctd[lbls == l] = 255
+
     mask_ctd_full = cv2.resize(mask_ctd, (sw, sh), interpolation=cv2.INTER_NEAREST)
 
+    # White bubble interior (catches '......', '?!' safely away from bubble outlines)
+    bubble_text_mask = _detect_white_bubbles_text(slice_bgr)
+
+    # RapidOCR (catches tilted/glowing text)
     ocr_mask = np.zeros((sh, sw), dtype=np.uint8)
     ocr_res, _ = ocr_engine(slice_bgr)
     if ocr_res:
         for box, txt, score in ocr_res:
-            if score >= 0.72 and len(txt.strip()) >= 1:
-                pts = np.array(box, dtype=np.int32)
-                cv2.fillPoly(ocr_mask, [pts], 255)
+            if score >= 0.70 and len(txt.strip()) >= 1:
+                cv2.fillPoly(ocr_mask, [np.array(box, dtype=np.int32)], 255)
 
-    return cv2.bitwise_or(mask_ctd_full, ocr_mask)
+    combined = cv2.bitwise_or(mask_ctd_full, ocr_mask)
+    return cv2.bitwise_or(combined, bubble_text_mask)
 
-def detect_text_smart(img_bgr, det_thresh=0.25, blk_conf_thresh=0.22, slice_h=1200, overlap=200):
+def detect_text_smart(img_bgr, det_thresh=0.25, blk_conf_thresh=0.22, include_sfx=False, slice_h=1200, overlap=200):
     h, w = img_bgr.shape[:2]
     if h <= 1600:
-        return _detect_slice_mask(img_bgr, det_thresh=det_thresh, blk_conf_thresh=blk_conf_thresh)
+        return _detect_slice_mask(img_bgr, det_thresh=det_thresh, blk_conf_thresh=blk_conf_thresh, include_sfx=include_sfx)
 
     full_mask = np.zeros((h, w), dtype=np.uint8)
     y = 0
     while y < h:
         y_end = min(h, y + slice_h)
-        slice_mask = _detect_slice_mask(img_bgr[y:y_end, :], det_thresh=det_thresh, blk_conf_thresh=blk_conf_thresh)
+        slice_mask = _detect_slice_mask(img_bgr[y:y_end, :], det_thresh=det_thresh, blk_conf_thresh=blk_conf_thresh, include_sfx=include_sfx)
         full_mask[y:y_end, :] = np.maximum(full_mask[y:y_end, :], slice_mask)
         if y_end == h:
             break
         y += slice_h - overlap
     return full_mask
-
-def auto_clean_image(img_bgr, det_thresh=0.25, dilation_size=15, high_precision=True, progress_callback=None):
-    raw_mask = detect_text_smart(img_bgr, det_thresh=det_thresh)
-    if np.count_nonzero(raw_mask) == 0:
-        return img_bgr
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilation_size, dilation_size))
-    mask_dilated = cv2.dilate(raw_mask, kernel, iterations=1)
-    return inpaint_with_mask(img_bgr, mask_dilated, high_precision=high_precision, progress_callback=progress_callback)
 
 # Session State Setup
 if "manual_orig" not in st.session_state:
@@ -287,18 +363,19 @@ if "manual_orig" not in st.session_state:
     st.session_state["manual_history"] = []
     st.session_state["manual_name"] = "image.png"
     st.session_state["manual_ver"] = 0
+    st.session_state["manual_step"] = "rect"  # "rect" | "mask_edit"
+    st.session_state["manual_mask"] = None
 
 if "auto_results" not in st.session_state:
     st.session_state["auto_results"] = []
 
 # Header
 st.markdown('<div class="main-title">⬛ استودیو کلینر هوشمند مانهوا و مانگا (دقت ۱:۱)</div>', unsafe_allow_html=True)
-st.markdown('<div class="sub-title">انتخاب دقیق مستطیلی نواحی + موتور بازسازی دو‌مرحله‌ای با کیفیت اصلی (بدون تاری) + حالت کلین خودکار</div>', unsafe_allow_html=True)
+st.markdown('<div class="sub-title">جریان ۳ مرحله‌ای: کادر کشیدن ⬅️ تشخیص دقیق متن و ادیت ماسک ⬅️ پاکسازی نهایی با رزولوشن اصلی + کلین خودکار</div>', unsafe_allow_html=True)
 
-# Top-level Mode Switcher
 mode = st.radio(
     "حالت کلین را انتخاب کنید:",
-    ["⬛ انتخاب مستطیلی (کادر کشیدن توسط شما)", "🤖 کلین خودکار (هوش مصنوعی)"],
+    ["⬛ کلین دستی هوشمند (مربع ⬅️ تشخیص متن ⬅️ ادیت ⬅️ پاک)", "🤖 کلین خودکار (هوش مصنوعی)"],
     horizontal=True,
     label_visibility="collapsed"
 )
@@ -306,7 +383,7 @@ mode = st.radio(
 st.markdown("---")
 
 # ==============================================================================
-# MODE 1: RECTANGLE BOX CLEANER
+# MODE 1: RECTANGLE -> EXTRACT TEXT -> EDIT MASK -> INPAINT
 # ==============================================================================
 if mode.startswith("⬛"):
     up_col, ctrl_col = st.columns([2, 1])
@@ -327,40 +404,91 @@ if mode.startswith("⬛"):
                     st.session_state["manual_history"] = []
                     st.session_state["manual_name"] = manual_file.name
                     st.session_state["manual_file_id"] = file_id
+                    st.session_state["manual_step"] = "rect"
+                    st.session_state["manual_mask"] = None
                     st.session_state["manual_ver"] += 1
 
     with ctrl_col:
-        high_prec_manual = st.checkbox("🎯 دقت فوق‌العاده (بازسازی ۲ مرحله‌ای بدون درز)", value=True)
+        high_prec_manual = st.checkbox("🎯 دقت فوق‌العاده (۲ مرحله‌ای ۱:۱)", value=True)
+        if st.session_state["manual_step"] == "rect":
+            extract_dil = st.slider("ضخامت اولیه ماسک حروف (پیکسل)", 3, 21, 9, 2)
+        else:
+            brush_size = st.slider("ضخامت قلم‌مو / پاک‌کن", 6, 70, 22, 2)
+
         b_col1, b_col2 = st.columns(2)
         with b_col1:
-            if st.button("↩️ بازگشت مرحله قبل", disabled=len(st.session_state["manual_history"]) == 0, use_container_width=True):
-                st.session_state["manual_curr"] = st.session_state["manual_history"].pop()
-                st.session_state["manual_ver"] += 1
-                st.rerun()
+            if st.session_state["manual_step"] == "mask_edit":
+                if st.button("⬅️ برگشت به کادر کشیدن", use_container_width=True):
+                    st.session_state["manual_step"] = "rect"
+                    st.session_state["manual_mask"] = None
+                    st.session_state["manual_ver"] += 1
+                    st.rerun()
+            else:
+                if st.button("↩️ برگشت مرحله قبل", disabled=len(st.session_state["manual_history"]) == 0, use_container_width=True):
+                    st.session_state["manual_curr"] = st.session_state["manual_history"].pop()
+                    st.session_state["manual_ver"] += 1
+                    st.rerun()
         with b_col2:
             if st.button("🔄 ریست به اصل", disabled=st.session_state["manual_orig"] is None, use_container_width=True):
                 st.session_state["manual_curr"] = st.session_state["manual_orig"].copy()
                 st.session_state["manual_history"] = []
+                st.session_state["manual_step"] = "rect"
+                st.session_state["manual_mask"] = None
                 st.session_state["manual_ver"] += 1
                 st.rerun()
 
     if st.session_state["manual_curr"] is not None:
         curr_bgr = st.session_state["manual_curr"]
         orig_bgr = st.session_state["manual_orig"]
+        h, w = curr_bgr.shape[:2]
 
         _, jpg_buf = cv2.imencode(".jpg", curr_bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
         img_b64 = base64.b64encode(jpg_buf).decode("utf-8")
 
-        canvas_key = f"rect_{st.session_state['manual_ver']}"
-        selected_rects = st_rect_canvas(img_b64, mime_type="image/jpeg", key=canvas_key)
+        if st.session_state["manual_step"] == "rect":
+            st.info("📌 **مرحله ۱ از ۲:** دور بخش‌هایی که باید تمیز شوند مستطیل بکشید و دکمه **«🔍 استخراج دقیق متن داخل کادرها»** را بزنید.")
+            res = st_editor_canvas(
+                img_b64,
+                mode="rect",
+                mime_type="image/jpeg",
+                key=f"rect_{st.session_state['manual_ver']}"
+            )
+            if isinstance(res, dict) and res.get("action") == "extract_rects" and res.get("rects"):
+                with st.spinner("🔍 در حال استخراج دقیق پیکسل‌های متن و افکت‌ها داخل کادرها..."):
+                    extracted_mask = extract_text_mask_in_rects(curr_bgr, res["rects"], dilation_px=extract_dil)
+                    st.session_state["manual_mask"] = extracted_mask
+                    st.session_state["manual_step"] = "mask_edit"
+                    st.session_state["manual_ver"] += 1
+                st.rerun()
 
-        if selected_rects and isinstance(selected_rects, list) and len(selected_rects) > 0:
-            with st.spinner(f"✨ در حال بازسازی دقیق {len(selected_rects)} مستطیل با رزولوشن اصلی ۱:۱..."):
-                st.session_state["manual_history"].append(curr_bgr.copy())
-                cleaned = inpaint_rects_directly(curr_bgr, selected_rects, high_precision=high_prec_manual)
-                st.session_state["manual_curr"] = cleaned
-                st.session_state["manual_ver"] += 1
-            st.rerun()
+        else:
+            st.warning("✏️ **مرحله ۲ از ۲ (ادیت ماسک):** نواحی قرمز پاک می‌شوند! با **قلم‌مو** بخش‌های جا مانده را اضافه و با **پاک‌کن** قسمت‌های اضافه (مثل لبه حباب/پنل) را حذف کنید، سپس **«✨ پاک کردن نهایی»** را بزنید.")
+            mask_b64 = encode_mask_overlay_b64(st.session_state["manual_mask"])
+            res = st_editor_canvas(
+                img_b64,
+                mode="mask_edit",
+                mask_b64=mask_b64,
+                mime_type="image/jpeg",
+                brush_size=brush_size,
+                key=f"mask_{st.session_state['manual_ver']}"
+            )
+            if isinstance(res, dict) and res.get("action") == "apply_mask" and res.get("mask_url"):
+                mask_url = res["mask_url"]
+                if mask_url.startswith("data:image/png;base64,"):
+                    b64_str = mask_url.split(",", 1)[1]
+                    mask_pil = Image.open(io.BytesIO(base64.b64decode(b64_str))).convert("RGBA")
+                    alpha_ch = np.array(mask_pil)[:, :, 3]
+                    if np.count_nonzero(alpha_ch) > 0:
+                        mask_full = cv2.resize(alpha_ch, (w, h), interpolation=cv2.INTER_NEAREST)
+                        binary_mask = (mask_full > 10).astype(np.uint8) * 255
+                        with st.spinner("✨ در حال پاکسازی نهایی با رزولوشن ۱:۱..."):
+                            st.session_state["manual_history"].append(curr_bgr.copy())
+                            cleaned = inpaint_with_mask(curr_bgr, binary_mask, high_precision=high_prec_manual)
+                            st.session_state["manual_curr"] = cleaned
+                            st.session_state["manual_step"] = "rect"
+                            st.session_state["manual_mask"] = None
+                            st.session_state["manual_ver"] += 1
+                        st.rerun()
 
         st.markdown("### 💾 دانلود خروجی")
         d1, d2 = st.columns(2)
@@ -387,7 +515,7 @@ if mode.startswith("⬛"):
                 key="dl_manual_psd"
             )
     else:
-        st.info("👆 برای شروع، یک تصویر آپلود کنید؛ سپس با موس روی متن‌ها و افکت‌هایی که باید پاک شوند مستطیل بکشید و دکمه «✨ پاکسازی مستطیل‌های انتخاب‌شده» را بزنید.")
+        st.info("👆 برای شروع، یک تصویر آپلود کنید؛ دور متن‌ها مستطیل بکشید، ماسک استخراج‌شده را ببینید و ادیت کنید، و در نهایت پاکسازی را انجام دهید.")
 
 
 # ==============================================================================
@@ -412,19 +540,44 @@ else:
             ]
         )
         if preset.startswith("⚡"):
-            thresh, dilation = 0.25, 15
+            thresh, dilation = 0.24, 11
         elif preset.startswith("🫧"):
-            thresh, dilation = 0.30, 11
+            thresh, dilation = 0.28, 9
         else:
-            thresh, dilation = 0.20, 27
+            thresh, dilation = 0.18, 21
 
+        include_sfx = st.checkbox("💥 شامل افکت‌های صوتی دست‌نویس (SFX)", value=True)
         high_prec_auto = st.checkbox("🎯 دقت فوق‌العاده (۲ مرحله‌ای ۱:۱)", value=True)
         with st.expander("⚙️ تنظیمات دستی پیشرفته"):
-            dilation = st.slider("گستردگی هاله (Dilation)", 9, 55, dilation, 2)
+            dilation = st.slider("گستردگی هاله (Dilation)", 5, 45, dilation, 2)
             thresh = st.slider("حساسیت تشخیص (Threshold)", 0.10, 0.60, thresh, 0.05)
 
     if auto_files:
-        if st.button("🚀 شروع کلین خودکار", type="primary", use_container_width=True):
+        act1, act2 = st.columns(2)
+        with act1:
+            run_direct = st.button("🚀 پاکسازی خودکار مستقیم", type="primary", use_container_width=True)
+        with act2:
+            run_review = st.button("🔍 استخراج ماسک برای ادیت دستی (تک‌عکس اول)", use_container_width=True)
+
+        if run_review:
+            uf = auto_files[0]
+            fb = np.asarray(bytearray(uf.read()), dtype=np.uint8)
+            img_bgr = cv2.imdecode(fb, cv2.IMREAD_COLOR)
+            with st.spinner(f"🔍 در حال ساخت ماسک خودکار برای {uf.name}..."):
+                raw_m = detect_text_smart(img_bgr, det_thresh=thresh, include_sfx=include_sfx)
+                if np.count_nonzero(raw_m) > 0:
+                    raw_m = cv2.dilate(raw_m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilation, dilation)))
+                st.session_state["manual_orig"] = img_bgr
+                st.session_state["manual_curr"] = img_bgr.copy()
+                st.session_state["manual_history"] = []
+                st.session_state["manual_name"] = uf.name
+                st.session_state["manual_file_id"] = f"auto_review_{uf.name}"
+                st.session_state["manual_mask"] = raw_m
+                st.session_state["manual_step"] = "mask_edit"
+                st.session_state["manual_ver"] += 1
+            st.success("✅ ماسک آماده است! از بالا گزینه «⬛ کلین دستی هوشمند» را انتخاب کنید تا ماسک را ادیت و پاک کنید.")
+
+        if run_direct:
             results = []
             prog = st.progress(0)
             status = st.empty()
@@ -436,8 +589,13 @@ else:
                 def on_blk(cur, total):
                     status.text(f"در حال پاکسازی {uf.name} ({idx+1}/{len(auto_files)}) — بلاک {cur} از {total}...")
 
-                status.text(f"در حال اسکن و تشخیص متن در {uf.name}...")
-                clean_bgr = auto_clean_image(img_bgr, det_thresh=thresh, dilation_size=dilation, high_precision=high_prec_auto, progress_callback=on_blk)
+                status.text(f"در حال اسکن و تشخیص متن (و علائم داخل حباب) در {uf.name}...")
+                raw_mask = detect_text_smart(img_bgr, det_thresh=thresh, include_sfx=include_sfx)
+                if np.count_nonzero(raw_mask) > 0:
+                    mask_dil = cv2.dilate(raw_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilation, dilation)))
+                    clean_bgr = inpaint_with_mask(img_bgr, mask_dil, high_precision=high_prec_auto, progress_callback=on_blk)
+                else:
+                    clean_bgr = img_bgr
                 results.append({"name": uf.name, "orig_bgr": img_bgr, "clean_bgr": clean_bgr})
                 prog.progress((idx + 1) / len(auto_files))
                 
@@ -474,14 +632,16 @@ else:
                         key=f"auto_psd_{idx}"
                     )
                 with b3:
-                    if st.button("⬛ روتوش با مستطیل", key=f"send_rect_{idx}", use_container_width=True):
+                    if st.button("⬛ روتوش با کادر", key=f"send_rect_{idx}", use_container_width=True):
                         st.session_state["manual_orig"] = res["orig_bgr"]
                         st.session_state["manual_curr"] = res["clean_bgr"].copy()
                         st.session_state["manual_history"] = []
                         st.session_state["manual_name"] = res["name"]
                         st.session_state["manual_file_id"] = f"from_auto_{idx}_{res['name']}"
+                        st.session_state["manual_step"] = "rect"
+                        st.session_state["manual_mask"] = None
                         st.session_state["manual_ver"] += 1
-                        st.info("تصویر به «انتخاب مستطیلی» ارسال شد! از بالا حالت اول را بزنید.")
+                        st.info("تصویر به «کلین دستی هوشمند» ارسال شد! از بالا حالت اول را بزنید.")
             st.markdown("---")
 
         if len(st.session_state["auto_results"]) > 1:

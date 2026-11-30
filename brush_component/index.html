@@ -35,7 +35,10 @@
   }
   .btn:hover { opacity: 0.9; }
   .btn:active { transform: scale(0.97); }
+  .btn-extract { background: linear-gradient(135deg, #0ea5e9, #2563eb); }
   .btn-apply { background: linear-gradient(135deg, #10b981, #059669); }
+  .btn-mode { background: #2563eb; }
+  .btn-mode.eraser { background: #d97706; }
   .btn-undo { background: #475569; }
   .btn-clear { background: #dc2626; }
   .badge {
@@ -75,12 +78,20 @@
 </style>
 </head>
 <body>
-<div class="toolbar">
-  <button class="btn btn-apply" onclick="sendRects()">✨ پاکسازی مستطیل‌های انتخاب‌شده</button>
-  <button class="btn btn-undo" onclick="undoLast()">↩️ حذف آخرین مستطیل</button>
-  <button class="btn btn-clear" onclick="clearAll()">🗑️ پاک کردن همه</button>
+<div class="toolbar" id="rectToolbar">
+  <button class="btn btn-extract" onclick="submitRects()">🔍 استخراج دقیق متن داخل کادرها</button>
+  <button class="btn btn-undo" onclick="undoRect()">↩️ حذف آخرین کادر</button>
+  <button class="btn btn-clear" onclick="clearRects()">🗑️ پاک کردن کادرها</button>
   <span class="badge" id="countBadge">تعداد: ۰</span>
-  <span class="hint">روی تصویر کلیک و درگ کنید تا کادر مستطیل بکشید</span>
+  <span class="hint">دور متن‌ها یا افکت‌ها مستطیل بکشید (برای تصاویر بلند اسکرول کنید)</span>
+</div>
+
+<div class="toolbar" id="maskToolbar" style="display:none;">
+  <button class="btn btn-apply" onclick="submitMask()">✨ پاک کردن نهایی</button>
+  <button class="btn btn-mode" id="modeBtn" onclick="toggleBrushMode()">🖌️ حالت: افزودن به ماسک</button>
+  <button class="btn btn-undo" onclick="undoMask()">↩️ برگشت</button>
+  <button class="btn btn-clear" onclick="clearMask()">🗑️ پاک کردن کل ماسک</button>
+  <span class="hint">نواحی قرمز پاک می‌شوند — با پاک‌کن اضافه‌ها را حذف کنید</span>
 </div>
 
 <div class="scroll-container" id="scrollBox">
@@ -95,12 +106,25 @@
   const drawCanvas = document.getElementById('drawCanvas');
   const bgCtx = bgCanvas.getContext('2d');
   const drawCtx = drawCanvas.getContext('2d');
+  const rectToolbar = document.getElementById('rectToolbar');
+  const maskToolbar = document.getElementById('maskToolbar');
   const countBadge = document.getElementById('countBadge');
+  const modeBtn = document.getElementById('modeBtn');
 
-  let rects = []; // [{x, y, w, h}] in normalized [0..1] coordinates
+  let currentMode = "rect";
+  let brushSize = 24;
+  let isEraser = false;
+
+  // Rect state
+  let rects = [];
   let isDragging = false;
   let startX = 0, startY = 0, curX = 0, curY = 0;
-  let currentImgB64 = "";
+
+  // Mask edit state
+  let isDrawingMask = false;
+  let maskHistory = [];
+
+  let currentRenderKey = "";
 
   function sendMessage(type, data) {
     window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data), "*");
@@ -110,72 +134,102 @@
     sendMessage("streamlit:setFrameHeight", { height: 790 });
   }
 
-  function updateBadge() {
-    countBadge.textContent = "تعداد: " + rects.length;
-  }
-
-  function redraw() {
+  // --- RECT MODE ---
+  function redrawRects() {
     const W = drawCanvas.width;
     const H = drawCanvas.height;
     drawCtx.clearRect(0, 0, W, H);
 
-    // Draw saved rectangles
     rects.forEach((r, idx) => {
-      const rx = r.x * W;
-      const ry = r.y * H;
-      const rw = r.w * W;
-      const rh = r.h * H;
-
-      drawCtx.fillStyle = "rgba(239, 68, 68, 0.32)";
+      const rx = r.x * W, ry = r.y * H, rw = r.w * W, rh = r.h * H;
+      drawCtx.fillStyle = "rgba(56, 189, 248, 0.22)";
       drawCtx.fillRect(rx, ry, rw, rh);
       drawCtx.lineWidth = 2;
-      drawCtx.strokeStyle = "#ef4444";
+      drawCtx.strokeStyle = "#38bdf8";
       drawCtx.strokeRect(rx, ry, rw, rh);
 
-      // Small index tag
-      drawCtx.fillStyle = "#ef4444";
+      drawCtx.fillStyle = "#0284c7";
       drawCtx.fillRect(rx, Math.max(0, ry - 18), 22, 18);
       drawCtx.fillStyle = "#ffffff";
       drawCtx.font = "bold 11px sans-serif";
       drawCtx.fillText((idx + 1).toString(), rx + 6, Math.max(13, ry - 5));
     });
 
-    // Draw active dragging rectangle
     if (isDragging) {
-      const rx = Math.min(startX, curX);
-      const ry = Math.min(startY, curY);
-      const rw = Math.abs(curX - startX);
-      const rh = Math.abs(curY - startY);
-
-      drawCtx.fillStyle = "rgba(56, 189, 248, 0.25)";
+      const rx = Math.min(startX, curX), ry = Math.min(startY, curY);
+      const rw = Math.abs(curX - startX), rh = Math.abs(curY - startY);
+      drawCtx.fillStyle = "rgba(56, 189, 248, 0.20)";
       drawCtx.fillRect(rx, ry, rw, rh);
       drawCtx.save();
       drawCtx.setLineDash([6, 4]);
       drawCtx.lineWidth = 2;
-      drawCtx.strokeStyle = "#38bdf8";
+      drawCtx.strokeStyle = "#7dd3fc";
       drawCtx.strokeRect(rx, ry, rw, rh);
       drawCtx.restore();
     }
-    updateBadge();
+    countBadge.textContent = "تعداد: " + rects.length;
   }
 
-  function undoLast() {
-    if (rects.length > 0) {
-      rects.pop();
-      redraw();
+  function undoRect() { if (rects.length > 0) { rects.pop(); redrawRects(); } }
+  function clearRects() { rects = []; redrawRects(); }
+  function submitRects() {
+    if (rects.length === 0) return;
+    sendMessage("streamlit:setComponentValue", { value: { action: "extract_rects", rects: rects } });
+  }
+
+  // --- MASK EDIT MODE ---
+  function toggleBrushMode() {
+    isEraser = !isEraser;
+    if (isEraser) {
+      modeBtn.textContent = "🧽 حالت: پاک‌کن ماسک";
+      modeBtn.classList.add("eraser");
+    } else {
+      modeBtn.textContent = "🖌️ حالت: افزودن به ماسک";
+      modeBtn.classList.remove("eraser");
     }
   }
 
-  function clearAll() {
-    rects = [];
-    redraw();
+  function saveMaskState() {
+    maskHistory.push(drawCanvas.toDataURL());
+    if (maskHistory.length > 20) maskHistory.shift();
   }
 
-  function sendRects() {
-    if (rects.length === 0) return;
-    sendMessage("streamlit:setComponentValue", { value: rects });
+  function undoMask() {
+    if (maskHistory.length > 0) {
+      const prev = new Image();
+      prev.onload = () => {
+        drawCtx.globalCompositeOperation = 'source-over';
+        drawCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
+        drawCtx.drawImage(prev, 0, 0);
+      };
+      prev.src = maskHistory.pop();
+    }
   }
 
+  function clearMask() {
+    saveMaskState();
+    drawCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
+  }
+
+  function submitMask() {
+    const maskUrl = drawCanvas.toDataURL("image/png");
+    sendMessage("streamlit:setComponentValue", { value: { action: "apply_mask", mask_url: maskUrl } });
+  }
+
+  function applyBrushStyle() {
+    drawCtx.lineWidth = brushSize;
+    drawCtx.lineCap = 'round';
+    drawCtx.lineJoin = 'round';
+    if (isEraser) {
+      drawCtx.globalCompositeOperation = 'destination-out';
+      drawCtx.strokeStyle = 'rgba(0,0,0,1)';
+    } else {
+      drawCtx.globalCompositeOperation = 'source-over';
+      drawCtx.strokeStyle = 'rgba(239, 68, 68, 0.72)';
+    }
+  }
+
+  // --- POINTER EVENTS ---
   function getPos(e) {
     const rect = drawCanvas.getBoundingClientRect();
     const clientX = e.touches ? e.touches[0].clientX : e.clientX;
@@ -189,53 +243,74 @@
   function onDown(e) {
     if (e.button && e.button !== 0) return;
     const pos = getPos(e);
-    isDragging = true;
-    startX = pos.x; startY = pos.y;
-    curX = pos.x; curY = pos.y;
-    redraw();
+    if (currentMode === "rect") {
+      isDragging = true;
+      startX = pos.x; startY = pos.y; curX = pos.x; curY = pos.y;
+      redrawRects();
+    } else {
+      saveMaskState();
+      isDrawingMask = true;
+      drawCtx.beginPath();
+      drawCtx.moveTo(pos.x, pos.y);
+      drawCtx.lineTo(pos.x + 0.01, pos.y + 0.01);
+      applyBrushStyle();
+      drawCtx.stroke();
+    }
   }
 
   function onMove(e) {
-    if (!isDragging) return;
-    const pos = getPos(e);
-    curX = pos.x; curY = pos.y;
-    redraw();
+    if (currentMode === "rect") {
+      if (!isDragging) return;
+      const pos = getPos(e);
+      curX = pos.x; curY = pos.y;
+      redrawRects();
+    } else {
+      if (!isDrawingMask) return;
+      const pos = getPos(e);
+      drawCtx.lineTo(pos.x, pos.y);
+      applyBrushStyle();
+      drawCtx.stroke();
+    }
   }
 
   function onUp() {
-    if (!isDragging) return;
-    isDragging = false;
-    const W = drawCanvas.width;
-    const H = drawCanvas.height;
-    const rx = Math.min(startX, curX);
-    const ry = Math.min(startY, curY);
-    const rw = Math.abs(curX - startX);
-    const rh = Math.abs(curY - startY);
-
-    if (rw >= 6 && rh >= 6) {
-      rects.push({
-        x: rx / W,
-        y: ry / H,
-        w: rw / W,
-        h: rh / H
-      });
+    if (currentMode === "rect") {
+      if (!isDragging) return;
+      isDragging = false;
+      const W = drawCanvas.width, H = drawCanvas.height;
+      const rx = Math.min(startX, curX), ry = Math.min(startY, curY);
+      const rw = Math.abs(curX - startX), rh = Math.abs(curY - startY);
+      if (rw >= 6 && rh >= 6) {
+        rects.push({ x: rx / W, y: ry / H, w: rw / W, h: rh / H });
+      }
+      redrawRects();
+    } else {
+      isDrawingMask = false;
     }
-    redraw();
   }
 
   drawCanvas.addEventListener('mousedown', onDown);
   window.addEventListener('mousemove', onMove);
   window.addEventListener('mouseup', onUp);
   drawCanvas.addEventListener('touchstart', (e) => { e.preventDefault(); onDown(e); }, { passive: false });
-  window.addEventListener('touchmove', (e) => { if (isDragging) { e.preventDefault(); onMove(e); } }, { passive: false });
+  window.addEventListener('touchmove', (e) => { if (isDragging || isDrawingMask) { e.preventDefault(); onMove(e); } }, { passive: false });
   window.addEventListener('touchend', onUp);
 
+  // --- STREAMLIT RENDER ---
   window.addEventListener("message", (event) => {
     if (event.data.type === "streamlit:render") {
       const args = event.data.args;
+      currentMode = args.mode || "rect";
+      brushSize = args.brush_size || 24;
       const mime = args.mime_type || "image/jpeg";
-      if (args.image_b64 && args.image_b64 !== currentImgB64) {
-        currentImgB64 = args.image_b64;
+      const maskB64 = args.mask_b64 || "";
+
+      rectToolbar.style.display = (currentMode === "rect") ? "flex" : "none";
+      maskToolbar.style.display = (currentMode === "mask_edit") ? "flex" : "none";
+
+      const renderKey = currentMode + "_" + (args.image_b64 ? args.image_b64.slice(0, 40) + args.image_b64.length : "") + "_" + maskB64.length;
+      if (args.image_b64 && renderKey !== currentRenderKey) {
+        currentRenderKey = renderKey;
         const img = new Image();
         img.onload = () => {
           const maxDisplayW = 760;
@@ -245,9 +320,23 @@
           bgCanvas.width = w; bgCanvas.height = h;
           drawCanvas.width = w; drawCanvas.height = h;
           bgCtx.drawImage(img, 0, 0, w, h);
+
+          drawCtx.globalCompositeOperation = 'source-over';
+          drawCtx.clearRect(0, 0, w, h);
           rects = [];
-          redraw();
-          setFrameHeight();
+          maskHistory = [];
+
+          if (currentMode === "mask_edit" && maskB64) {
+            const mImg = new Image();
+            mImg.onload = () => {
+              drawCtx.drawImage(mImg, 0, 0, w, h);
+              setFrameHeight();
+            };
+            mImg.src = "data:image/png;base64," + maskB64;
+          } else {
+            if (currentMode === "rect") redrawRects();
+            setFrameHeight();
+          }
         };
         img.src = "data:" + mime + ";base64," + args.image_b64;
       } else {
