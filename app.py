@@ -4,6 +4,7 @@ import numpy as np
 import onnxruntime as ort
 import os
 import io
+import gc
 import base64
 import zipfile
 from PIL import Image
@@ -53,15 +54,19 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# 2. Load Models (Cached)
+# 2. Load Models (Cached & Portable)
 @st.cache_resource
 def load_models():
-    det_path = '/home/amirhossein/manga_cleaner_models/comic-text-detector.onnx'
-    lama_path = '/home/amirhossein/manga_cleaner_models/lama_fp32.onnx'
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    local_det = os.path.join(base_dir, 'models', 'comic-text-detector.onnx')
+    local_lama = os.path.join(base_dir, 'models', 'lama_fp32.onnx')
+
+    det_path = local_det if os.path.exists(local_det) else os.path.expanduser('~/manga_cleaner_models/comic-text-detector.onnx')
+    lama_path = local_lama if os.path.exists(local_lama) else os.path.expanduser('~/manga_cleaner_models/lama_fp32.onnx')
     
     sess_options = ort.SessionOptions()
     sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    sess_options.intra_op_num_threads = 8
+    sess_options.intra_op_num_threads = 0  # Auto-detect CPU cores/threads
     
     providers = ort.get_available_providers()
     preferred = ['CUDAExecutionProvider', 'CPUExecutionProvider'] if 'CUDAExecutionProvider' in providers else ['CPUExecutionProvider']
@@ -418,18 +423,18 @@ if mode.startswith("⬛"):
         b_col1, b_col2 = st.columns(2)
         with b_col1:
             if st.session_state["manual_step"] == "mask_edit":
-                if st.button("⬅️ برگشت به کادر کشیدن", use_container_width=True):
+                if st.button("⬅️ برگشت به کادر کشیدن", width="stretch"):
                     st.session_state["manual_step"] = "rect"
                     st.session_state["manual_mask"] = None
                     st.session_state["manual_ver"] += 1
                     st.rerun()
             else:
-                if st.button("↩️ برگشت مرحله قبل", disabled=len(st.session_state["manual_history"]) == 0, use_container_width=True):
+                if st.button("↩️ برگشت مرحله قبل", disabled=len(st.session_state["manual_history"]) == 0, width="stretch"):
                     st.session_state["manual_curr"] = st.session_state["manual_history"].pop()
                     st.session_state["manual_ver"] += 1
                     st.rerun()
         with b_col2:
-            if st.button("🔄 ریست به اصل", disabled=st.session_state["manual_orig"] is None, use_container_width=True):
+            if st.button("🔄 ریست به اصل", disabled=st.session_state["manual_orig"] is None, width="stretch"):
                 st.session_state["manual_curr"] = st.session_state["manual_orig"].copy()
                 st.session_state["manual_history"] = []
                 st.session_state["manual_step"] = "rect"
@@ -490,15 +495,15 @@ if mode.startswith("⬛"):
                             st.session_state["manual_ver"] += 1
                         st.rerun()
 
-        st.markdown("### 💾 دانلود خروجی")
-        d1, d2 = st.columns(2)
+        st.markdown("### 💾 ذخیره و دانلود خروجی")
+        d1, d2, d3 = st.columns(3)
         fname = st.session_state["manual_name"]
         ext = ".png" if fname.lower().endswith(".png") else ".jpg"
         with d1:
             ok, out_buf = cv2.imencode(ext, curr_bgr)
             if ok:
                 st.download_button(
-                    label=f"⬇️ دانلود تصویر تمیزشده ({ext.upper()[1:]})",
+                    label=f"⬇️ دانلود تصویر ({ext.upper()[1:]})",
                     data=out_buf.tobytes(),
                     file_name=f"cleaned_{fname}",
                     mime="image/png" if ext == ".png" else "image/jpeg",
@@ -508,12 +513,19 @@ if mode.startswith("⬛"):
             psd_bytes = create_layered_psd_bytes(orig_bgr, curr_bgr)
             base_n = os.path.splitext(fname)[0]
             st.download_button(
-                label="🎨 دانلود لایه‌باز فتوشاپ (PSD)",
+                label="🎨 دانلود لایه‌باز (PSD)",
                 data=psd_bytes,
                 file_name=f"cleaned_{base_n}.psd",
                 mime="image/vnd.adobe.photoshop",
                 key="dl_manual_psd"
             )
+        with d3:
+            if st.button("💾 ذخیره مستقیم در دسکتاپ", key="save_manual_disk", width="stretch"):
+                manual_out_dir = os.path.expanduser("~/Desktop/Manga_Cleaner_Output")
+                os.makedirs(manual_out_dir, exist_ok=True)
+                save_p = os.path.join(manual_out_dir, f"cleaned_{fname}")
+                cv2.imwrite(save_p, curr_bgr)
+                st.success(f"✅ ذخیره شد در: {save_p}")
     else:
         st.info("👆 برای شروع، یک تصویر آپلود کنید؛ دور متن‌ها مستطیل بکشید، ماسک استخراج‌شده را ببینید و ادیت کنید، و در نهایت پاکسازی را انجام دهید.")
 
@@ -548,6 +560,10 @@ else:
 
         include_sfx = st.checkbox("💥 شامل افکت‌های صوتی دست‌نویس (SFX)", value=True)
         high_prec_auto = st.checkbox("🎯 دقت فوق‌العاده (۲ مرحله‌ای ۱:۱)", value=True)
+        output_dir = st.text_input(
+            "📁 پوشه ذخیره خودکار روی سیستم:",
+            value=os.path.expanduser("~/Desktop/Manga_Cleaner_Output")
+        )
         with st.expander("⚙️ تنظیمات دستی پیشرفته"):
             dilation = st.slider("گستردگی هاله (Dilation)", 5, 45, dilation, 2)
             thresh = st.slider("حساسیت تشخیص (Threshold)", 0.10, 0.60, thresh, 0.05)
@@ -555,9 +571,9 @@ else:
     if auto_files:
         act1, act2 = st.columns(2)
         with act1:
-            run_direct = st.button("🚀 پاکسازی خودکار مستقیم", type="primary", use_container_width=True)
+            run_direct = st.button("🚀 پاکسازی و ذخیره خودکار در پوشه", type="primary", width="stretch")
         with act2:
-            run_review = st.button("🔍 استخراج ماسک برای ادیت دستی (تک‌عکس اول)", use_container_width=True)
+            run_review = st.button("🔍 استخراج ماسک برای ادیت دستی (تک‌عکس اول)", width="stretch")
 
         if run_review:
             uf = auto_files[0]
@@ -578,6 +594,10 @@ else:
             st.success("✅ ماسک آماده است! از بالا گزینه «⬛ کلین دستی هوشمند» را انتخاب کنید تا ماسک را ادیت و پاک کنید.")
 
         if run_direct:
+            os.makedirs(output_dir, exist_ok=True)
+            orig_cache_dir = os.path.join(output_dir, ".originals")
+            os.makedirs(orig_cache_dir, exist_ok=True)
+
             results = []
             prog = st.progress(0)
             status = st.empty()
@@ -585,56 +605,96 @@ else:
             for idx, uf in enumerate(auto_files):
                 fb = np.asarray(bytearray(uf.read()), dtype=np.uint8)
                 img_bgr = cv2.imdecode(fb, cv2.IMREAD_COLOR)
+                if img_bgr is None:
+                    continue
+                ih, iw = img_bgr.shape[:2]
+
+                orig_path = os.path.join(orig_cache_dir, uf.name)
+                cv2.imwrite(orig_path, img_bgr)
                 
                 def on_blk(cur, total):
-                    status.text(f"در حال پاکسازی {uf.name} ({idx+1}/{len(auto_files)}) — بلاک {cur} از {total}...")
+                    status.text(f"در حال پاکسازی و ذخیره {uf.name} ({idx+1}/{len(auto_files)}) — بلاک {cur} از {total}...")
 
-                status.text(f"در حال اسکن و تشخیص متن (و علائم داخل حباب) در {uf.name}...")
+                status.text(f"در حال اسکن و تشخیص متن در {uf.name} ({idx+1}/{len(auto_files)})...")
                 raw_mask = detect_text_smart(img_bgr, det_thresh=thresh, include_sfx=include_sfx)
                 if np.count_nonzero(raw_mask) > 0:
                     mask_dil = cv2.dilate(raw_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilation, dilation)))
                     clean_bgr = inpaint_with_mask(img_bgr, mask_dil, high_precision=high_prec_auto, progress_callback=on_blk)
                 else:
                     clean_bgr = img_bgr
-                results.append({"name": uf.name, "orig_bgr": img_bgr, "clean_bgr": clean_bgr})
+
+                out_path = os.path.join(output_dir, f"cleaned_{uf.name}")
+                cv2.imwrite(out_path, clean_bgr)
+
+                results.append({
+                    "name": uf.name,
+                    "out_path": out_path,
+                    "orig_path": orig_path,
+                    "shape": (iw, ih)
+                })
+                # Free RAM immediately so 80+ files never cause OOM!
+                del img_bgr, clean_bgr, raw_mask
+                gc.collect()
                 prog.progress((idx + 1) / len(auto_files))
                 
             st.session_state["auto_results"] = results
-            status.success("🎉 پاکسازی خودکار تمام صفحات با موفقیت انجام شد!")
+            st.session_state["auto_output_dir"] = output_dir
+            status.success(f"🎉 تمام {len(results)} تصویر با موفقیت پاکسازی و مستقیم در `{output_dir}` ذخیره شدند!")
 
     if st.session_state["auto_results"]:
-        for idx, res in enumerate(st.session_state["auto_results"]):
-            st.markdown(f"### 📄 `{res['name']}` ({res['orig_bgr'].shape[1]}×{res['orig_bgr'].shape[0]})")
+        saved_dir = st.session_state.get("auto_output_dir", os.path.expanduser("~/Desktop/Manga_Cleaner_Output"))
+        st.success(f"📁 محل ذخیره فایل‌ها روی سیستم: `{saved_dir}` ({len(st.session_state['auto_results'])} فایل)")
+
+        all_res = st.session_state["auto_results"]
+        if len(all_res) > 5:
+            st.info(f"برای جلوگیری از سنگین شدن مرورگر، می‌توانید صفحه مورد نظر را برای پیش‌نمایش انتخاب کنید (همه فایل‌ها در پوشه ذخیره شده‌اند).")
+            preview_idx = st.selectbox(
+                "انتخاب تصویر برای مشاهده پیش‌نمایش یا دانلود تکی:",
+                range(len(all_res)),
+                format_func=lambda i: f"{i+1}. {all_res[i]['name']}"
+            )
+            display_indices = [preview_idx]
+        else:
+            display_indices = list(range(len(all_res)))
+
+        for idx in display_indices:
+            res = all_res[idx]
+            if not os.path.exists(res["out_path"]):
+                continue
+            orig_bgr = cv2.imread(res["orig_path"]) if os.path.exists(res["orig_path"]) else None
+            clean_bgr = cv2.imread(res["out_path"])
+            st.markdown(f"### 📄 `{res['name']}` ({res['shape'][0]}×{res['shape'][1]})")
             c1, c2 = st.columns(2)
             with c1:
-                st.image(cv2.cvtColor(res["orig_bgr"], cv2.COLOR_BGR2RGB), caption="قبل (اصلی)", use_container_width=True)
+                if orig_bgr is not None:
+                    st.image(cv2.cvtColor(orig_bgr, cv2.COLOR_BGR2RGB), caption="قبل (اصلی)", width="stretch")
             with c2:
-                st.image(cv2.cvtColor(res["clean_bgr"], cv2.COLOR_BGR2RGB), caption="بعد (کلین خودکار)", use_container_width=True)
+                st.image(cv2.cvtColor(clean_bgr, cv2.COLOR_BGR2RGB), caption="بعد (کلین خودکار)", width="stretch")
                 b1, b2, b3 = st.columns(3)
                 ext = ".png" if res["name"].lower().endswith(".png") else ".jpg"
                 with b1:
-                    ok, buf = cv2.imencode(ext, res["clean_bgr"])
-                    if ok:
+                    with open(res["out_path"], "rb") as f_out:
                         st.download_button(
                             label=f"⬇️ {ext.upper()[1:]}",
-                            data=buf.tobytes(),
+                            data=f_out.read(),
                             file_name=f"cleaned_{res['name']}",
                             mime="image/png" if ext == ".png" else "image/jpeg",
                             key=f"auto_dl_{idx}"
                         )
                 with b2:
-                    psd_b = create_layered_psd_bytes(res["orig_bgr"], res["clean_bgr"])
-                    st.download_button(
-                        label="🎨 PSD",
-                        data=psd_b,
-                        file_name=f"cleaned_{os.path.splitext(res['name'])[0]}.psd",
-                        mime="image/vnd.adobe.photoshop",
-                        key=f"auto_psd_{idx}"
-                    )
+                    if orig_bgr is not None:
+                        psd_b = create_layered_psd_bytes(orig_bgr, clean_bgr)
+                        st.download_button(
+                            label="🎨 PSD",
+                            data=psd_b,
+                            file_name=f"cleaned_{os.path.splitext(res['name'])[0]}.psd",
+                            mime="image/vnd.adobe.photoshop",
+                            key=f"auto_psd_{idx}"
+                        )
                 with b3:
-                    if st.button("⬛ روتوش با کادر", key=f"send_rect_{idx}", use_container_width=True):
-                        st.session_state["manual_orig"] = res["orig_bgr"]
-                        st.session_state["manual_curr"] = res["clean_bgr"].copy()
+                    if st.button("⬛ روتوش با کادر", key=f"send_rect_{idx}", width="stretch"):
+                        st.session_state["manual_orig"] = orig_bgr if orig_bgr is not None else clean_bgr
+                        st.session_state["manual_curr"] = clean_bgr.copy()
                         st.session_state["manual_history"] = []
                         st.session_state["manual_name"] = res["name"]
                         st.session_state["manual_file_id"] = f"from_auto_{idx}_{res['name']}"
@@ -644,13 +704,12 @@ else:
                         st.info("تصویر به «کلین دستی هوشمند» ارسال شد! از بالا حالت اول را بزنید.")
             st.markdown("---")
 
-        if len(st.session_state["auto_results"]) > 1:
+        if len(all_res) > 1:
             zip_buf = io.BytesIO()
             with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
-                for res in st.session_state["auto_results"]:
-                    ext = ".png" if res["name"].lower().endswith(".png") else ".jpg"
-                    _, b = cv2.imencode(ext, res["clean_bgr"])
-                    zf.writestr(f"cleaned_{res['name']}", b.tobytes())
+                for res in all_res:
+                    if os.path.exists(res["out_path"]):
+                        zf.write(res["out_path"], arcname=f"cleaned_{res['name']}")
             st.download_button(
                 label="📦 دانلود همه تصاویر به صورت یکجا (ZIP)",
                 data=zip_buf.getvalue(),
