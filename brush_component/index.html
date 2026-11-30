@@ -36,10 +36,17 @@
   .btn:hover { opacity: 0.9; }
   .btn:active { transform: scale(0.97); }
   .btn-apply { background: linear-gradient(135deg, #10b981, #059669); }
-  .btn-mode { background: #2563eb; }
-  .btn-mode.eraser { background: #d97706; }
   .btn-undo { background: #475569; }
   .btn-clear { background: #dc2626; }
+  .badge {
+    background: #1e293b;
+    color: #38bdf8;
+    padding: 6px 12px;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 700;
+    border: 1px solid #334155;
+  }
   .hint {
     font-size: 12px;
     color: #94a3b8;
@@ -69,11 +76,11 @@
 </head>
 <body>
 <div class="toolbar">
-  <button class="btn btn-apply" onclick="sendMask()">✨ پاکسازی نواحی انتخاب‌شده</button>
-  <button class="btn btn-mode" id="modeBtn" onclick="toggleMode()">🖌️ حالت: قلم‌مو</button>
-  <button class="btn btn-undo" onclick="undoLast()">↩️ برگشت</button>
-  <button class="btn btn-clear" onclick="clearMask()">🗑️ پاک کردن همه خط‌ها</button>
-  <span class="hint">برای تصاویر بلند با اسکرول به پایین بیایید</span>
+  <button class="btn btn-apply" onclick="sendRects()">✨ پاکسازی مستطیل‌های انتخاب‌شده</button>
+  <button class="btn btn-undo" onclick="undoLast()">↩️ حذف آخرین مستطیل</button>
+  <button class="btn btn-clear" onclick="clearAll()">🗑️ پاک کردن همه</button>
+  <span class="badge" id="countBadge">تعداد: ۰</span>
+  <span class="hint">روی تصویر کلیک و درگ کنید تا کادر مستطیل بکشید</span>
 </div>
 
 <div class="scroll-container" id="scrollBox">
@@ -88,12 +95,11 @@
   const drawCanvas = document.getElementById('drawCanvas');
   const bgCtx = bgCanvas.getContext('2d');
   const drawCtx = drawCanvas.getContext('2d');
-  const modeBtn = document.getElementById('modeBtn');
+  const countBadge = document.getElementById('countBadge');
 
-  let brushSize = 30;
-  let drawing = false;
-  let isEraser = false;
-  let history = [];
+  let rects = []; // [{x, y, w, h}] in normalized [0..1] coordinates
+  let isDragging = false;
+  let startX = 0, startY = 0, curX = 0, curY = 0;
   let currentImgB64 = "";
 
   function sendMessage(type, data) {
@@ -104,41 +110,70 @@
     sendMessage("streamlit:setFrameHeight", { height: 790 });
   }
 
-  function toggleMode() {
-    isEraser = !isEraser;
-    if (isEraser) {
-      modeBtn.textContent = "🧽 حالت: پاک‌کن خط";
-      modeBtn.classList.add("eraser");
-    } else {
-      modeBtn.textContent = "🖌️ حالت: قلم‌مو";
-      modeBtn.classList.remove("eraser");
-    }
+  function updateBadge() {
+    countBadge.textContent = "تعداد: " + rects.length;
   }
 
-  function saveState() {
-    history.push(drawCanvas.toDataURL());
-    if (history.length > 25) history.shift();
+  function redraw() {
+    const W = drawCanvas.width;
+    const H = drawCanvas.height;
+    drawCtx.clearRect(0, 0, W, H);
+
+    // Draw saved rectangles
+    rects.forEach((r, idx) => {
+      const rx = r.x * W;
+      const ry = r.y * H;
+      const rw = r.w * W;
+      const rh = r.h * H;
+
+      drawCtx.fillStyle = "rgba(239, 68, 68, 0.32)";
+      drawCtx.fillRect(rx, ry, rw, rh);
+      drawCtx.lineWidth = 2;
+      drawCtx.strokeStyle = "#ef4444";
+      drawCtx.strokeRect(rx, ry, rw, rh);
+
+      // Small index tag
+      drawCtx.fillStyle = "#ef4444";
+      drawCtx.fillRect(rx, Math.max(0, ry - 18), 22, 18);
+      drawCtx.fillStyle = "#ffffff";
+      drawCtx.font = "bold 11px sans-serif";
+      drawCtx.fillText((idx + 1).toString(), rx + 6, Math.max(13, ry - 5));
+    });
+
+    // Draw active dragging rectangle
+    if (isDragging) {
+      const rx = Math.min(startX, curX);
+      const ry = Math.min(startY, curY);
+      const rw = Math.abs(curX - startX);
+      const rh = Math.abs(curY - startY);
+
+      drawCtx.fillStyle = "rgba(56, 189, 248, 0.25)";
+      drawCtx.fillRect(rx, ry, rw, rh);
+      drawCtx.save();
+      drawCtx.setLineDash([6, 4]);
+      drawCtx.lineWidth = 2;
+      drawCtx.strokeStyle = "#38bdf8";
+      drawCtx.strokeRect(rx, ry, rw, rh);
+      drawCtx.restore();
+    }
+    updateBadge();
   }
 
   function undoLast() {
-    if (history.length > 0) {
-      const prev = new Image();
-      prev.onload = () => {
-        drawCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
-        drawCtx.drawImage(prev, 0, 0);
-      };
-      prev.src = history.pop();
+    if (rects.length > 0) {
+      rects.pop();
+      redraw();
     }
   }
 
-  function clearMask() {
-    saveState();
-    drawCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
+  function clearAll() {
+    rects = [];
+    redraw();
   }
 
-  function sendMask() {
-    const maskData = drawCanvas.toDataURL("image/png");
-    sendMessage("streamlit:setComponentValue", { value: maskData });
+  function sendRects() {
+    if (rects.length === 0) return;
+    sendMessage("streamlit:setComponentValue", { value: rects });
   }
 
   function getPos(e) {
@@ -146,59 +181,58 @@
     const clientX = e.touches ? e.touches[0].clientX : e.clientX;
     const clientY = e.touches ? e.touches[0].clientY : e.clientY;
     return {
-      x: (clientX - rect.left) * (drawCanvas.width / rect.width),
-      y: (clientY - rect.top) * (drawCanvas.height / rect.height)
+      x: Math.max(0, Math.min(drawCanvas.width, (clientX - rect.left) * (drawCanvas.width / rect.width))),
+      y: Math.max(0, Math.min(drawCanvas.height, (clientY - rect.top) * (drawCanvas.height / rect.height)))
     };
   }
 
-  function startDraw(e) {
+  function onDown(e) {
     if (e.button && e.button !== 0) return;
-    saveState();
-    drawing = true;
     const pos = getPos(e);
-    drawCtx.beginPath();
-    drawCtx.moveTo(pos.x, pos.y);
-    drawCtx.lineTo(pos.x + 0.01, pos.y + 0.01);
-    applyStrokeStyle();
-    drawCtx.stroke();
+    isDragging = true;
+    startX = pos.x; startY = pos.y;
+    curX = pos.x; curY = pos.y;
+    redraw();
   }
 
-  function moveDraw(e) {
-    if (!drawing) return;
+  function onMove(e) {
+    if (!isDragging) return;
     const pos = getPos(e);
-    drawCtx.lineTo(pos.x, pos.y);
-    applyStrokeStyle();
-    drawCtx.stroke();
+    curX = pos.x; curY = pos.y;
+    redraw();
   }
 
-  function endDraw() {
-    drawing = false;
-  }
+  function onUp() {
+    if (!isDragging) return;
+    isDragging = false;
+    const W = drawCanvas.width;
+    const H = drawCanvas.height;
+    const rx = Math.min(startX, curX);
+    const ry = Math.min(startY, curY);
+    const rw = Math.abs(curX - startX);
+    const rh = Math.abs(curY - startY);
 
-  function applyStrokeStyle() {
-    drawCtx.lineWidth = brushSize;
-    drawCtx.lineCap = 'round';
-    drawCtx.lineJoin = 'round';
-    if (isEraser) {
-      drawCtx.globalCompositeOperation = 'destination-out';
-      drawCtx.strokeStyle = 'rgba(0,0,0,1)';
-    } else {
-      drawCtx.globalCompositeOperation = 'source-over';
-      drawCtx.strokeStyle = 'rgba(239, 68, 68, 0.72)';
+    if (rw >= 6 && rh >= 6) {
+      rects.push({
+        x: rx / W,
+        y: ry / H,
+        w: rw / W,
+        h: rh / H
+      });
     }
+    redraw();
   }
 
-  drawCanvas.addEventListener('mousedown', startDraw);
-  drawCanvas.addEventListener('mousemove', moveDraw);
-  window.addEventListener('mouseup', endDraw);
-  drawCanvas.addEventListener('touchstart', (e) => { e.preventDefault(); startDraw(e); }, { passive: false });
-  drawCanvas.addEventListener('touchmove', (e) => { e.preventDefault(); moveDraw(e); }, { passive: false });
-  window.addEventListener('touchend', endDraw);
+  drawCanvas.addEventListener('mousedown', onDown);
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', onUp);
+  drawCanvas.addEventListener('touchstart', (e) => { e.preventDefault(); onDown(e); }, { passive: false });
+  window.addEventListener('touchmove', (e) => { if (isDragging) { e.preventDefault(); onMove(e); } }, { passive: false });
+  window.addEventListener('touchend', onUp);
 
   window.addEventListener("message", (event) => {
     if (event.data.type === "streamlit:render") {
       const args = event.data.args;
-      brushSize = args.brush_size || 30;
       const mime = args.mime_type || "image/jpeg";
       if (args.image_b64 && args.image_b64 !== currentImgB64) {
         currentImgB64 = args.image_b64;
@@ -211,8 +245,8 @@
           bgCanvas.width = w; bgCanvas.height = h;
           drawCanvas.width = w; drawCanvas.height = h;
           bgCtx.drawImage(img, 0, 0, w, h);
-          drawCtx.clearRect(0, 0, w, h);
-          history = [];
+          rects = [];
+          redraw();
           setFrameHeight();
         };
         img.src = "data:" + mime + ";base64," + args.image_b64;

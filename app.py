@@ -6,16 +6,15 @@ import os
 import io
 import base64
 import zipfile
-from PIL import Image
 import pytoshop
 from pytoshop.user import nested_layers
 from rapidocr_onnxruntime import RapidOCR
-from brush_component import st_brush_canvas
+from brush_component import st_rect_canvas
 
 # 1. Page Configuration
 st.set_page_config(
-    page_title="Manga & Manhwa Cleaner Studio",
-    page_icon="🖌️",
+    page_title="Manga & Manhwa Cleaner Studio Pro",
+    page_icon="⬛",
     layout="wide",
     initial_sidebar_state="collapsed"
 )
@@ -104,54 +103,123 @@ def create_layered_psd_bytes(orig_bgr: np.ndarray, clean_bgr: np.ndarray) -> byt
     psd.write(buf)
     return buf.getvalue()
 
-# 4. Core LaMa Inpainting Engine
-def inpaint_with_mask(img_bgr: np.ndarray, mask_gray: np.ndarray, pad_size: int = 80, progress_callback=None) -> np.ndarray:
+# 4. High-Precision LaMa Inference (1:1 Native 512x512 Windowing + Soft Feathered Blending + 2-Pass)
+def _run_lama_512(crop_bgr: np.ndarray, mask_bin: np.ndarray) -> np.ndarray:
+    rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+    rgb = np.transpose(rgb, (2, 0, 1))[np.newaxis, ...]
+    m_in = (mask_bin.astype(np.float32) / 255.0 > 0.5).astype(np.float32)[np.newaxis, np.newaxis, ...]
+    out = sess_lama.run(None, {'image': rgb, 'mask': m_in})[0][0]
+    out_img = np.clip(np.transpose(out, (1, 2, 0)), 0, 255).astype(np.uint8)
+    return cv2.cvtColor(out_img, cv2.COLOR_RGB2BGR)
+
+def _inpaint_single_box(img_bgr: np.ndarray, mask_gray: np.ndarray, x: int, y: int, bw: int, bh: int, high_precision: bool = True) -> np.ndarray:
     h, w = img_bgr.shape[:2]
-    merge_k = cv2.getStructuringElement(cv2.MORPH_RECT, (35, 35))
+    cx, cy = x + bw // 2, y + bh // 2
+
+    # Native 1:1 512x512 window if box fits comfortably inside 420x420 (Zero Blur!)
+    if bw <= 420 and bh <= 420:
+        x1 = cx - 256
+        y1 = cy - 256
+        x2 = x1 + 512
+        y2 = y1 + 512
+
+        # Compute reflection padding if window crosses image boundaries
+        pad_l = max(0, -x1)
+        pad_t = max(0, -y1)
+        pad_r = max(0, x2 - w)
+        pad_b = max(0, y2 - h)
+
+        sx1, sy1 = max(0, x1), max(0, y1)
+        sx2, sy2 = min(w, x2), min(h, y2)
+
+        patch_img = img_bgr[sy1:sy2, sx1:sx2]
+        patch_msk = mask_gray[sy1:sy2, sx1:sx2]
+
+        if pad_l or pad_t or pad_r or pad_b:
+            patch_img = cv2.copyMakeBorder(patch_img, pad_t, pad_b, pad_l, pad_r, cv2.BORDER_REFLECT_101)
+            patch_msk = cv2.copyMakeBorder(patch_msk, pad_t, pad_b, pad_l, pad_r, cv2.BORDER_CONSTANT, value=0)
+
+        out_512 = _run_lama_512(patch_img, patch_msk)
+        if high_precision:
+            # Pass 2 refinement on inner repaired result for smoother textures
+            out_512 = _run_lama_512(out_512, patch_msk)
+
+        # Extract valid region back (without reflection borders)
+        valid_out = out_512[pad_t:512 - pad_b, pad_l:512 - pad_r]
+        valid_msk = mask_gray[sy1:sy2, sx1:sx2]
+
+        # Soft 3px feathered edge blend for zero seam lines
+        alpha = cv2.GaussianBlur(valid_msk.astype(np.float32) / 255.0, (5, 5), 0)[..., np.newaxis]
+        alpha = np.where(valid_msk[..., np.newaxis] > 0, np.clip(alpha * 1.4, 0.0, 1.0), 0.0)
+
+        orig_region = img_bgr[sy1:sy2, sx1:sx2].astype(np.float32)
+        blended = valid_out.astype(np.float32) * alpha + orig_region * (1.0 - alpha)
+        img_bgr[sy1:sy2, sx1:sx2] = np.clip(blended, 0, 255).astype(np.uint8)
+        return img_bgr
+
+    # For huge regions (> 420px): minimal context padding + Lanczos/Cubic + 2-Pass
+    pad = max(int(max(bw, bh) * 0.25), 64)
+    x1, y1 = max(0, x - pad), max(0, y - pad)
+    x2, y2 = min(w, x + bw + pad), min(h, y + bh + pad)
+    side = max(x2 - x1, y2 - y1)
+    x1_sq, y1_sq = max(0, cx - side // 2), max(0, cy - side // 2)
+    x2_sq, y2_sq = min(w, x1_sq + side), min(h, y1_sq + side)
+    x1_sq, y1_sq = max(0, x2_sq - side), max(0, y2_sq - side)
+
+    crop_img = img_bgr[y1_sq:y2_sq, x1_sq:x2_sq]
+    crop_msk = mask_gray[y1_sq:y2_sq, x1_sq:x2_sq]
+    ch_sq, cw_sq = crop_img.shape[:2]
+
+    c_512 = cv2.resize(crop_img, (512, 512), interpolation=cv2.INTER_AREA)
+    m_512 = cv2.resize(crop_msk, (512, 512), interpolation=cv2.INTER_NEAREST)
+
+    out_512 = _run_lama_512(c_512, m_512)
+    if high_precision:
+        out_512 = _run_lama_512(out_512, m_512)
+
+    inp_crop = cv2.resize(out_512, (cw_sq, ch_sq), interpolation=cv2.INTER_LANCZOS4)
+    alpha = cv2.GaussianBlur(crop_msk.astype(np.float32) / 255.0, (5, 5), 0)[..., np.newaxis]
+    alpha = np.where(crop_msk[..., np.newaxis] > 0, np.clip(alpha * 1.4, 0.0, 1.0), 0.0)
+
+    blended = inp_crop.astype(np.float32) * alpha + crop_img.astype(np.float32) * (1.0 - alpha)
+    img_bgr[y1_sq:y2_sq, x1_sq:x2_sq] = np.clip(blended, 0, 255).astype(np.uint8)
+    return img_bgr
+
+def inpaint_with_mask(img_bgr: np.ndarray, mask_gray: np.ndarray, high_precision: bool = True, progress_callback=None) -> np.ndarray:
+    merge_k = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 25))
     merged = cv2.dilate(mask_gray, merge_k)
     contours, _ = cv2.findContours(merged, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    
+
     clean_img = img_bgr.copy()
-    valid_contours = [c for c in contours if cv2.boundingRect(c)[2] * cv2.boundingRect(c)[3] >= 60]
+    valid_contours = [c for c in contours if cv2.boundingRect(c)[2] * cv2.boundingRect(c)[3] >= 40]
     total_blocks = len(valid_contours)
-    
+
     for i, cnt in enumerate(valid_contours):
         if progress_callback:
             progress_callback(i + 1, total_blocks)
-            
         x, y, bw, bh = cv2.boundingRect(cnt)
-        pad = max(int(max(bw, bh) * 0.35), pad_size)
-        x1, y1 = max(0, x - pad), max(0, y - pad)
-        x2, y2 = min(w, x + bw + pad), min(h, y + bh + pad)
-        
-        side = max(x2 - x1, y2 - y1)
-        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
-        x1_sq, y1_sq = max(0, cx - side // 2), max(0, cy - side // 2)
-        x2_sq, y2_sq = min(w, x1_sq + side), min(h, y1_sq + side)
-        x1_sq, y1_sq = max(0, x2_sq - side), max(0, y2_sq - side)
-        
-        crop_img = clean_img[y1_sq:y2_sq, x1_sq:x2_sq]
-        crop_mask = mask_gray[y1_sq:y2_sq, x1_sq:x2_sq]
-        ch_sq, cw_sq = crop_img.shape[:2]
-        
-        crop_512 = cv2.resize(crop_img, (512, 512), interpolation=cv2.INTER_AREA)
-        mask_512 = cv2.resize(crop_mask, (512, 512), interpolation=cv2.INTER_NEAREST)
-        
-        crop_rgb = cv2.cvtColor(crop_512, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-        crop_rgb = np.transpose(crop_rgb, (2, 0, 1))[np.newaxis, ...]
-        mask_in = (mask_512.astype(np.float32) / 255.0 > 0.5).astype(np.float32)[np.newaxis, np.newaxis, ...]
-        
-        lama_out = sess_lama.run(None, {'image': crop_rgb, 'mask': mask_in})[0][0]
-        out_img = np.transpose(lama_out, (1, 2, 0))
-        out_img = np.clip(out_img, 0, 255).astype(np.uint8)
-        out_bgr = cv2.cvtColor(out_img, cv2.COLOR_RGB2BGR)
-        
-        inpainted_crop = cv2.resize(out_bgr, (cw_sq, ch_sq), interpolation=cv2.INTER_CUBIC)
-        
-        mask_region = crop_mask > 0
-        clean_crop = clean_img[y1_sq:y2_sq, x1_sq:x2_sq]
-        clean_crop[mask_region] = inpainted_crop[mask_region]
-        clean_img[y1_sq:y2_sq, x1_sq:x2_sq] = clean_crop
+        clean_img = _inpaint_single_box(clean_img, mask_gray, x, y, bw, bh, high_precision=high_precision)
+
+    return clean_img
+
+def inpaint_rects_directly(img_bgr: np.ndarray, rects_norm: list, high_precision: bool = True) -> np.ndarray:
+    h, w = img_bgr.shape[:2]
+    clean_img = img_bgr.copy()
+    mask_full = np.zeros((h, w), dtype=np.uint8)
+
+    for r in rects_norm:
+        rx = max(0, int(r["x"] * w))
+        ry = max(0, int(r["y"] * h))
+        rw = max(1, int(r["w"] * w))
+        rh = max(1, int(r["h"] * h))
+        cv2.rectangle(mask_full, (rx, ry), (min(w, rx + rw), min(h, ry + rh)), 255, -1)
+
+    for r in rects_norm:
+        rx = max(0, int(r["x"] * w))
+        ry = max(0, int(r["y"] * h))
+        rw = max(1, int(r["w"] * w))
+        rh = max(1, int(r["h"] * h))
+        clean_img = _inpaint_single_box(clean_img, mask_full, rx, ry, rw, rh, high_precision=high_precision)
 
     return clean_img
 
@@ -204,13 +272,13 @@ def detect_text_smart(img_bgr, det_thresh=0.25, blk_conf_thresh=0.22, slice_h=12
         y += slice_h - overlap
     return full_mask
 
-def auto_clean_image(img_bgr, det_thresh=0.25, dilation_size=15, pad_size=80, progress_callback=None):
+def auto_clean_image(img_bgr, det_thresh=0.25, dilation_size=15, high_precision=True, progress_callback=None):
     raw_mask = detect_text_smart(img_bgr, det_thresh=det_thresh)
     if np.count_nonzero(raw_mask) == 0:
         return img_bgr
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilation_size, dilation_size))
     mask_dilated = cv2.dilate(raw_mask, kernel, iterations=1)
-    return inpaint_with_mask(img_bgr, mask_dilated, pad_size=pad_size, progress_callback=progress_callback)
+    return inpaint_with_mask(img_bgr, mask_dilated, high_precision=high_precision, progress_callback=progress_callback)
 
 # Session State Setup
 if "manual_orig" not in st.session_state:
@@ -224,13 +292,13 @@ if "auto_results" not in st.session_state:
     st.session_state["auto_results"] = []
 
 # Header
-st.markdown('<div class="main-title">🖌️ استودیو کلینر هوشمند مانهوا و مانگا</div>', unsafe_allow_html=True)
-st.markdown('<div class="sub-title">دو حالت کاری در یک ابزار: کلین دقیق دستی با براش روی نواحی دلخواه + کلین تمام‌اتوماتیک هوش مصنوعی</div>', unsafe_allow_html=True)
+st.markdown('<div class="main-title">⬛ استودیو کلینر هوشمند مانهوا و مانگا (دقت ۱:۱)</div>', unsafe_allow_html=True)
+st.markdown('<div class="sub-title">انتخاب دقیق مستطیلی نواحی + موتور بازسازی دو‌مرحله‌ای با کیفیت اصلی (بدون تاری) + حالت کلین خودکار</div>', unsafe_allow_html=True)
 
 # Top-level Mode Switcher
 mode = st.radio(
     "حالت کلین را انتخاب کنید:",
-    ["🖌️ کلین دستی با براش (انتخاب ناحیه توسط شما)", "🤖 کلین خودکار (هوش مصنوعی)"],
+    ["⬛ انتخاب مستطیلی (کادر کشیدن توسط شما)", "🤖 کلین خودکار (هوش مصنوعی)"],
     horizontal=True,
     label_visibility="collapsed"
 )
@@ -238,9 +306,9 @@ mode = st.radio(
 st.markdown("---")
 
 # ==============================================================================
-# MODE 1: MANUAL BRUSH CLEANER
+# MODE 1: RECTANGLE BOX CLEANER
 # ==============================================================================
-if mode.startswith("🖌️"):
+if mode.startswith("⬛"):
     up_col, ctrl_col = st.columns([2, 1])
     with up_col:
         manual_file = st.file_uploader(
@@ -262,7 +330,7 @@ if mode.startswith("🖌️"):
                     st.session_state["manual_ver"] += 1
 
     with ctrl_col:
-        brush_size = st.slider("ضخامت قلم‌مو (Brush Size)", 8, 90, 32, 2)
+        high_prec_manual = st.checkbox("🎯 دقت فوق‌العاده (بازسازی ۲ مرحله‌ای بدون درز)", value=True)
         b_col1, b_col2 = st.columns(2)
         with b_col1:
             if st.button("↩️ بازگشت مرحله قبل", disabled=len(st.session_state["manual_history"]) == 0, use_container_width=True):
@@ -279,32 +347,21 @@ if mode.startswith("🖌️"):
     if st.session_state["manual_curr"] is not None:
         curr_bgr = st.session_state["manual_curr"]
         orig_bgr = st.session_state["manual_orig"]
-        h, w = curr_bgr.shape[:2]
 
-        # Encode working image for canvas
-        _, jpg_buf = cv2.imencode(".jpg", curr_bgr, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        _, jpg_buf = cv2.imencode(".jpg", curr_bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
         img_b64 = base64.b64encode(jpg_buf).decode("utf-8")
 
-        canvas_key = f"brush_{st.session_state['manual_ver']}"
-        mask_data_url = st_brush_canvas(img_b64, mime_type="image/jpeg", brush_size=brush_size, key=canvas_key)
+        canvas_key = f"rect_{st.session_state['manual_ver']}"
+        selected_rects = st_rect_canvas(img_b64, mime_type="image/jpeg", key=canvas_key)
 
-        if mask_data_url and isinstance(mask_data_url, str) and mask_data_url.startswith("data:image/png;base64,"):
-            b64_str = mask_data_url.split(",", 1)[1]
-            mask_pil = Image.open(io.BytesIO(base64.b64decode(b64_str))).convert("RGBA")
-            alpha_ch = np.array(mask_pil)[:, :, 3]
+        if selected_rects and isinstance(selected_rects, list) and len(selected_rects) > 0:
+            with st.spinner(f"✨ در حال بازسازی دقیق {len(selected_rects)} مستطیل با رزولوشن اصلی ۱:۱..."):
+                st.session_state["manual_history"].append(curr_bgr.copy())
+                cleaned = inpaint_rects_directly(curr_bgr, selected_rects, high_precision=high_prec_manual)
+                st.session_state["manual_curr"] = cleaned
+                st.session_state["manual_ver"] += 1
+            st.rerun()
 
-            if np.count_nonzero(alpha_ch) > 0:
-                mask_full = cv2.resize(alpha_ch, (w, h), interpolation=cv2.INTER_NEAREST)
-                binary_mask = (mask_full > 10).astype(np.uint8) * 255
-
-                with st.spinner("✨ در حال پاکسازی نواحی علامت‌گذاری‌شده..."):
-                    st.session_state["manual_history"].append(curr_bgr.copy())
-                    cleaned = inpaint_with_mask(curr_bgr, binary_mask, pad_size=80)
-                    st.session_state["manual_curr"] = cleaned
-                    st.session_state["manual_ver"] += 1
-                st.rerun()
-
-        # Download section for manual result
         st.markdown("### 💾 دانلود خروجی")
         d1, d2 = st.columns(2)
         fname = st.session_state["manual_name"]
@@ -330,7 +387,7 @@ if mode.startswith("🖌️"):
                 key="dl_manual_psd"
             )
     else:
-        st.info("👆 برای شروع، یک تصویر مانهوا یا وب‌تون آپلود کنید؛ سپس با قلم‌مو روی قسمت‌هایی که باید پاک شوند بکشید و دکمه «✨ پاکسازی نواحی انتخاب‌شده» را بزنید.")
+        st.info("👆 برای شروع، یک تصویر آپلود کنید؛ سپس با موس روی متن‌ها و افکت‌هایی که باید پاک شوند مستطیل بکشید و دکمه «✨ پاکسازی مستطیل‌های انتخاب‌شده» را بزنید.")
 
 
 # ==============================================================================
@@ -355,16 +412,16 @@ else:
             ]
         )
         if preset.startswith("⚡"):
-            thresh, dilation, pad = 0.25, 15, 80
+            thresh, dilation = 0.25, 15
         elif preset.startswith("🫧"):
-            thresh, dilation, pad = 0.30, 11, 60
+            thresh, dilation = 0.30, 11
         else:
-            thresh, dilation, pad = 0.20, 29, 100
+            thresh, dilation = 0.20, 27
 
+        high_prec_auto = st.checkbox("🎯 دقت فوق‌العاده (۲ مرحله‌ای ۱:۱)", value=True)
         with st.expander("⚙️ تنظیمات دستی پیشرفته"):
             dilation = st.slider("گستردگی هاله (Dilation)", 9, 55, dilation, 2)
             thresh = st.slider("حساسیت تشخیص (Threshold)", 0.10, 0.60, thresh, 0.05)
-            pad = st.slider("حاشیه بافت (Context Pad)", 60, 160, pad, 10)
 
     if auto_files:
         if st.button("🚀 شروع کلین خودکار", type="primary", use_container_width=True):
@@ -380,7 +437,7 @@ else:
                     status.text(f"در حال پاکسازی {uf.name} ({idx+1}/{len(auto_files)}) — بلاک {cur} از {total}...")
 
                 status.text(f"در حال اسکن و تشخیص متن در {uf.name}...")
-                clean_bgr = auto_clean_image(img_bgr, det_thresh=thresh, dilation_size=dilation, pad_size=pad, progress_callback=on_blk)
+                clean_bgr = auto_clean_image(img_bgr, det_thresh=thresh, dilation_size=dilation, high_precision=high_prec_auto, progress_callback=on_blk)
                 results.append({"name": uf.name, "orig_bgr": img_bgr, "clean_bgr": clean_bgr})
                 prog.progress((idx + 1) / len(auto_files))
                 
@@ -417,14 +474,14 @@ else:
                         key=f"auto_psd_{idx}"
                     )
                 with b3:
-                    if st.button("🖌️ روتوش با براش", key=f"send_brush_{idx}", use_container_width=True):
+                    if st.button("⬛ روتوش با مستطیل", key=f"send_rect_{idx}", use_container_width=True):
                         st.session_state["manual_orig"] = res["orig_bgr"]
                         st.session_state["manual_curr"] = res["clean_bgr"].copy()
                         st.session_state["manual_history"] = []
                         st.session_state["manual_name"] = res["name"]
                         st.session_state["manual_file_id"] = f"from_auto_{idx}_{res['name']}"
                         st.session_state["manual_ver"] += 1
-                        st.info("تصویر به «کلین دستی با براش» ارسال شد! از بالا حالت براش دستی را انتخاب کنید.")
+                        st.info("تصویر به «انتخاب مستطیلی» ارسال شد! از بالا حالت اول را بزنید.")
             st.markdown("---")
 
         if len(st.session_state["auto_results"]) > 1:
