@@ -380,7 +380,11 @@ st.markdown('<div class="sub-title">جریان ۳ مرحله‌ای: کادر ک
 
 mode = st.radio(
     "حالت کلین را انتخاب کنید:",
-    ["⬛ کلین دستی هوشمند (مربع ⬅️ تشخیص متن ⬅️ ادیت ⬅️ پاک)", "🤖 کلین خودکار (هوش مصنوعی)"],
+    [
+        "⬛ کلین دستی هوشمند (مربع ⬅️ تشخیص متن ⬅️ ادیت ⬅️ پاک)",
+        "🤖 کلین خودکار (هوش مصنوعی)",
+        "✂️ برش، کراپ و کپی (Crop & Split)"
+    ],
     horizontal=True,
     label_visibility="collapsed"
 )
@@ -533,7 +537,7 @@ if mode.startswith("⬛"):
 # ==============================================================================
 # MODE 2: AUTO AI CLEANER
 # ==============================================================================
-else:
+elif mode.startswith("🤖"):
     c_left, c_right = st.columns([2, 1])
     with c_left:
         auto_files = st.file_uploader(
@@ -717,3 +721,203 @@ else:
                 mime="application/zip",
                 key="auto_zip_all"
             )
+
+
+# ==============================================================================
+# MODE 3: CROP, TRIM & COPY / SPLIT
+# ==============================================================================
+else:
+    st.subheader("✂️ برش از بالا و پایین، کراپ بخشی از تصویر و کپی‌گرفتن")
+
+    src_col1, src_col2 = st.columns([2, 1])
+    with src_col1:
+        crop_up = st.file_uploader(
+            "تصویر مورد نظر برای برش/کراپ را آپلود کنید (JPG, PNG, WebP):",
+            type=["jpg", "jpeg", "png", "webp"],
+            key="crop_uploader"
+        )
+        if crop_up is not None:
+            cid = f"crop_{crop_up.name}_{crop_up.size}"
+            if st.session_state.get("crop_file_id") != cid:
+                fb = np.asarray(bytearray(crop_up.read()), dtype=np.uint8)
+                dec = cv2.imdecode(fb, cv2.IMREAD_COLOR)
+                if dec is not None:
+                    st.session_state["crop_img"] = dec
+                    st.session_state["crop_name"] = crop_up.name
+                    st.session_state["crop_file_id"] = cid
+                    st.session_state["crop_ver"] = st.session_state.get("crop_ver", 0) + 1
+
+    with src_col2:
+        if st.session_state.get("manual_curr") is not None:
+            if st.button("📥 آوردن تصویر فعلی از کلینر دستی", width="stretch"):
+                st.session_state["crop_img"] = st.session_state["manual_curr"].copy()
+                st.session_state["crop_name"] = st.session_state.get("manual_name", "cleaned.png")
+                st.session_state["crop_file_id"] = f"from_manual_{st.session_state.get('manual_ver', 0)}"
+                st.session_state["crop_ver"] = st.session_state.get("crop_ver", 0) + 1
+                st.rerun()
+
+    if st.session_state.get("crop_img") is not None:
+        c_img = st.session_state["crop_img"]
+        cname = st.session_state.get("crop_name", "cropped.png")
+        ch, cw = c_img.shape[:2]
+        ext = ".png" if cname.lower().endswith(".png") else ".jpg"
+
+        crop_tab1, crop_tab2, crop_tab3 = st.tabs([
+            "✂️ برش از بالا/پایین/طرفین",
+            "📐 برش با کادر مستطیل و کپی کردن",
+            "🔪 تقسیم رول بلند به چند صفحه (Split)"
+        ])
+
+        # --- SUBTAB 1: Trim Top / Bottom / Left / Right ---
+        with crop_tab1:
+            if "trim_vals" not in st.session_state or st.session_state.get("trim_img_id") != st.session_state.get("crop_file_id"):
+                st.session_state["trim_vals"] = [0, 0, 0, 0]  # top, bottom, left, right
+                st.session_state["trim_img_id"] = st.session_state.get("crop_file_id")
+
+            if st.button("🪄 حذف خودکار حاشیه‌های سفید بالا و پایین", key="auto_trim_btn"):
+                gray = cv2.cvtColor(c_img, cv2.COLOR_BGR2GRAY)
+                non_white_rows = np.where(np.min(gray, axis=1) < 245)[0]
+                if len(non_white_rows) > 0:
+                    t_top = int(non_white_rows[0])
+                    t_bot = int(ch - 1 - non_white_rows[-1])
+                    st.session_state["trim_vals"] = [t_top, t_bot, 0, 0]
+                st.rerun()
+
+            tc1, tc2, tc3, tc4 = st.columns(4)
+            with tc1:
+                trim_top = st.number_input("برش از بالا (پیکسل)", 0, max(0, ch - 20), st.session_state["trim_vals"][0], step=20)
+            with tc2:
+                trim_bot = st.number_input("برش از پایین (پیکسل)", 0, max(0, ch - 20), st.session_state["trim_vals"][1], step=20)
+            with tc3:
+                trim_left = st.number_input("برش از چپ (پیکسل)", 0, max(0, cw - 20), st.session_state["trim_vals"][2], step=10)
+            with tc4:
+                trim_right = st.number_input("برش از راست (پیکسل)", 0, max(0, cw - 20), st.session_state["trim_vals"][3], step=10)
+
+            y1, y2 = int(trim_top), max(int(trim_top) + 10, ch - int(trim_bot))
+            x1, x2 = int(trim_left), max(int(trim_left) + 10, cw - int(trim_right))
+
+            # Preview with red cut guides
+            guide_img = c_img.copy()
+            if trim_top > 0:
+                cv2.line(guide_img, (0, y1), (cw, y1), (0, 0, 255), max(3, cw // 200))
+            if trim_bot > 0:
+                cv2.line(guide_img, (0, y2), (cw, y2), (0, 0, 255), max(3, cw // 200))
+            if trim_left > 0:
+                cv2.line(guide_img, (x1, 0), (x1, ch), (0, 0, 255), max(3, cw // 200))
+            if trim_right > 0:
+                cv2.line(guide_img, (x2, 0), (x2, ch), (0, 0, 255), max(3, cw // 200))
+
+            cropped_res = c_img[y1:y2, x1:x2]
+            p1, p2 = st.columns(2)
+            with p1:
+                st.image(cv2.cvtColor(guide_img, cv2.COLOR_BGR2RGB), caption=f"محل برش (خطوط قرمز) — اصلی: {cw}×{ch}", width="stretch")
+            with p2:
+                st.image(cv2.cvtColor(cropped_res, cv2.COLOR_BGR2RGB), caption=f"پیش‌نمایش برش‌خورده: {cropped_res.shape[1]}×{cropped_res.shape[0]}", width="stretch")
+
+                a1, a2, a3 = st.columns(3)
+                with a1:
+                    ok, cbuf = cv2.imencode(ext, cropped_res)
+                    if ok:
+                        st.download_button(
+                            label=f"⬇️ دانلود ({ext.upper()[1:]})",
+                            data=cbuf.tobytes(),
+                            file_name=f"cropped_{cname}",
+                            mime="image/png" if ext == ".png" else "image/jpeg",
+                            key="dl_cropped_trim"
+                        )
+                with a2:
+                    if st.button("💾 کپی در دسکتاپ", key="save_crop_desk", width="stretch"):
+                        out_d = os.path.expanduser("~/Desktop/Manga_Cleaner_Output")
+                        os.makedirs(out_d, exist_ok=True)
+                        sp = os.path.join(out_d, f"cropped_{cname}")
+                        cv2.imwrite(sp, cropped_res)
+                        st.success(f"✅ ذخیره شد: {sp}")
+                with a3:
+                    if st.button("⬛ ارسال به کلینر", key="send_crop_to_clean", width="stretch"):
+                        st.session_state["manual_orig"] = cropped_res.copy()
+                        st.session_state["manual_curr"] = cropped_res.copy()
+                        st.session_state["manual_history"] = []
+                        st.session_state["manual_name"] = f"cropped_{cname}"
+                        st.session_state["manual_file_id"] = f"cropped_{cname}_{cropped_res.shape}"
+                        st.session_state["manual_step"] = "rect"
+                        st.session_state["manual_mask"] = None
+                        st.session_state["manual_ver"] += 1
+                        st.info("ارسال شد! از بالا حالت «کلین دستی هوشمند» را انتخاب کنید.")
+
+        # --- SUBTAB 2: Crop Boxes & Copy ---
+        with crop_tab2:
+            st.info("دور بخش‌های دلخواه کادر مستطیل بکشید و دکمه آبی بالای تصویر را بزنید تا هر کادر به صورت یک فایل جدید کپی و برش داده شود.")
+            _, jbuf = cv2.imencode(".jpg", c_img, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            cb64 = base64.b64encode(jbuf).decode("utf-8")
+            box_res = st_editor_canvas(
+                cb64,
+                mode="rect",
+                mime_type="image/jpeg",
+                key=f"crop_boxes_{st.session_state.get('crop_ver', 0)}"
+            )
+            if isinstance(box_res, dict) and box_res.get("action") == "extract_rects" and box_res.get("rects"):
+                st.session_state["copied_crops"] = []
+                for idx, r in enumerate(box_res["rects"]):
+                    rx1 = max(0, int(r["x"] * cw))
+                    ry1 = max(0, int(r["y"] * ch))
+                    rx2 = min(cw, rx1 + max(1, int(r["w"] * cw)))
+                    ry2 = min(ch, ry1 + max(1, int(r["h"] * ch)))
+                    piece = c_img[ry1:ry2, rx1:rx2].copy()
+                    st.session_state["copied_crops"].append((f"copy_{idx+1}_{cname}", piece))
+
+            if st.session_state.get("copied_crops"):
+                crops = st.session_state["copied_crops"]
+                st.success(f"✅ {len(crops)} برش آماده شد!")
+                cols = st.columns(min(3, len(crops)))
+                zip_c = io.BytesIO()
+                with zipfile.ZipFile(zip_c, "w", zipfile.ZIP_DEFLATED) as zf:
+                    for i, (pn, piece) in enumerate(crops):
+                        _, pbuf = cv2.imencode(ext, piece)
+                        zf.writestr(pn, pbuf.tobytes())
+                        with cols[i % len(cols)]:
+                            st.image(cv2.cvtColor(piece, cv2.COLOR_BGR2RGB), caption=f"{pn} ({piece.shape[1]}×{piece.shape[0]})", width="stretch")
+                            st.download_button(
+                                label=f"⬇️ دانلود {i+1}",
+                                data=pbuf.tobytes(),
+                                file_name=pn,
+                                mime="image/png" if ext == ".png" else "image/jpeg",
+                                key=f"dl_copy_piece_{i}"
+                            )
+                if len(crops) > 1:
+                    st.download_button(
+                        label="📦 دانلود همه برش‌ها (ZIP)",
+                        data=zip_c.getvalue(),
+                        file_name="copied_crops.zip",
+                        mime="application/zip",
+                        key="dl_all_copied_crops"
+                    )
+
+        # --- SUBTAB 3: Auto-Split Long Strip ---
+        with crop_tab3:
+            split_h = st.slider("ارتفاع هر قطعه برش (پیکسل):", 800, 4000, 2000, 100)
+            num_parts = max(1, (ch + split_h - 1) // split_h)
+            st.write(f"این تصویر (`{cw}×{ch}`) به **{num_parts} قطعه** تقسیم می‌شود.")
+            if st.button("🔪 برش و ذخیره همه قطعات روی دسکتاپ", key="btn_split_strip", width="stretch"):
+                split_dir = os.path.expanduser("~/Desktop/Manga_Cleaner_Output/Split_Pages")
+                os.makedirs(split_dir, exist_ok=True)
+                base_n = os.path.splitext(cname)[0]
+                zip_s = io.BytesIO()
+                with zipfile.ZipFile(zip_s, "w", zipfile.ZIP_DEFLATED) as zf:
+                    for i in range(num_parts):
+                        sy1 = i * split_h
+                        sy2 = min(ch, (i + 1) * split_h)
+                        part = c_img[sy1:sy2, :]
+                        part_name = f"{base_n}_part{i+1:02d}{ext}"
+                        cv2.imwrite(os.path.join(split_dir, part_name), part)
+                        _, pb = cv2.imencode(ext, part)
+                        zf.writestr(part_name, pb.tobytes())
+                st.success(f"✅ هر {num_parts} قطعه در `{split_dir}` ذخیره شدند!")
+                st.download_button(
+                    label="📦 دانلود قطعات (ZIP)",
+                    data=zip_s.getvalue(),
+                    file_name=f"{base_n}_split.zip",
+                    mime="application/zip",
+                    key="dl_split_zip"
+                )
+    else:
+        st.info("👆 برای برش یا کپی، یک تصویر آپلود کنید یا با دکمه بالا تصویر فعلی را از کلینر دستی بیاورید.")
