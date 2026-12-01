@@ -27,6 +27,8 @@ from engine import (
     typeset_persian_boxes,
     extract_ocr_blocks_grouped,
     translate_text_to_persian,
+    natural_sort_key,
+    stitch_images_advanced,
 )
 
 # 1. Page Configuration
@@ -119,6 +121,7 @@ mode = st.radio(
         "🚀 خط تولید یک‌کلیکی چپتر",
         "💬 دستیار تایپ‌ست فارسی",
         "🌍 ترجمه هوشمند (فقط ترجمه)",
+        "🧩 ترکیب و دسته‌بندی (Batch Stitch)",
     ],
     horizontal=True,
     label_visibility="collapsed"
@@ -796,7 +799,7 @@ elif mode.startswith("💬"):
 # ==============================================================================
 # TAB 6: TRANSLATION ONLY (IMAGES OR TEXT/SCRIPT -> NATURAL PERSIAN)
 # ==============================================================================
-else:
+elif mode.startswith("🌍"):
     st.subheader("🌍 مترجم هوشمند مانهوا و مانگا (بدون نیاز به کلین)")
     st.info("عکس‌های خام را بدهید تا خودکار دیالوگ‌ها را بخواند و به فارسی ترجمه کند، یا متن/فایل `dialogue_script.txt` را برای ترجمه یک‌جا وارد کنید!")
 
@@ -958,3 +961,193 @@ else:
                 mime="text/plain",
                 key="dl_tr_raw_txt"
             )
+
+
+# ==============================================================================
+# TAB 7: BATCH STITCH & GROUP EDITOR (e.g. 100 images -> 10 editable long strips)
+# ==============================================================================
+else:
+    st.subheader("🧩 ترکیب و دسته‌بندی عکس‌ها (مثلاً تبدیل ۱۰۰ عکس به ۱۰ استریپ طولانی قابل ویرایش)")
+    st.info("عکس‌ها را آپلود کنید یا مسیر پوشه را بدهید، دسته‌بندی اولیه را مشخص کنید، هر دسته و ترتیب عکس‌هایش را به دلخواه ادیت کنید و سپس خروجی طولانی بسازید!")
+
+    bs_c1, bs_c2 = st.columns([2, 1])
+    with bs_c1:
+        bs_src = st.radio("منبع تصاویر:", ["📤 آپلود دسته‌ای از مرورگر", "📂 خواندن از پوشه سیستم (پیشنهادی برای ۱۰۰+ عکس)"], horizontal=True, key="bs_src")
+        bs_items = {}  # name -> bytes or disk path
+        bs_is_disk = False
+
+        if bs_src.startswith("📤"):
+            bs_files = st.file_uploader("تصاویر را انتخاب کنید:", type=["jpg", "jpeg", "png", "webp"], accept_multiple_files=True, key="bs_up")
+            if bs_files:
+                for f in sorted(bs_files, key=lambda x: natural_sort_key(x.name)):
+                    bs_items[f.name] = f.getvalue()
+        else:
+            bs_dir = st.text_input("مسیر پوشه تصاویر:", value="/home/amirhossein/Downloads/Telegram Desktop/Horrible test (3)", key="bs_dir")
+            if bs_dir and os.path.isdir(bs_dir):
+                bs_is_disk = True
+                dfs = [f for f in sorted(os.listdir(bs_dir), key=natural_sort_key) if f.lower().endswith(('.jpg', '.jpeg', '.png', '.webp'))]
+                for df in dfs:
+                    bs_items[df] = os.path.join(bs_dir, df)
+                st.caption(f"📂 تعداد **{len(bs_items)}** تصویر به ترتیب طبیعی شماره‌گذاری (`1, 2, ..., 100`) آماده است.")
+
+    with bs_c2:
+        group_mode = st.radio("روش دسته‌بندی اولیه:", ["🎯 بر اساس تعداد خروجی نهایی (مثلاً ۱۰ فایل)", "🔢 بر اساس تعداد عکس در هر دسته"], key="bs_gmode")
+        if group_mode.startswith("🎯"):
+            target_groups = st.number_input("تعداد فایل نهایی:", min_value=1, max_value=100, value=10, step=1)
+        else:
+            per_group = st.number_input("تعداد عکس در هر دسته:", min_value=1, max_value=100, value=10, step=1)
+
+    all_names = list(bs_items.keys())
+    if all_names:
+        # Build / Rebuild initial groups when user clicks generate groups or source changes
+        src_sig = f"{len(all_names)}_{all_names[0]}_{all_names[-1]}"
+        need_init = st.session_state.get("bs_sig") != src_sig
+
+        if st.button("🔄 اعمال / بازسازی دسته‌بندی اولیه", width="stretch") or need_init:
+            st.session_state["bs_sig"] = src_sig
+            groups = []
+            if group_mode.startswith("🎯"):
+                n_g = min(int(target_groups), len(all_names))
+                chunks = np.array_split(all_names, n_g)
+                for i, ch_arr in enumerate(chunks, 1):
+                    if len(ch_arr) > 0:
+                        groups.append({"name": f"strip_{i:02d}", "files": list(ch_arr)})
+            else:
+                step = int(per_group)
+                for idx_g, i in enumerate(range(0, len(all_names), step), 1):
+                    groups.append({"name": f"strip_{idx_g:02d}", "files": all_names[i:i + step]})
+            st.session_state["bs_groups"] = groups
+
+        groups = st.session_state.get("bs_groups", [])
+
+        st.markdown("### ✏️ ویرایش دسته‌ها و ترتیب تصاویر")
+        g_ctrl1, g_ctrl2 = st.columns([1, 3])
+        with g_ctrl1:
+            if st.button("➕ افزودن دسته خالی جدید", width="stretch"):
+                groups.append({"name": f"strip_{len(groups)+1:02d}", "files": []})
+                st.session_state["bs_groups"] = groups
+                st.rerun()
+        with g_ctrl2:
+            st.caption("در هر دسته می‌توانید نام فایل خروجی را تغییر دهید، عکس اضافه/کم کنید یا ترتیبشان را عوض کنید.")
+
+        updated_groups = []
+        to_delete = None
+        for g_idx, grp in enumerate(groups):
+            with st.expander(f"📦 دسته {g_idx+1}: `{grp['name']}` ({len(grp['files'])} عکس)", expanded=(len(groups) <= 5)):
+                ec1, ec2, ec3 = st.columns([2, 4, 1])
+                with ec1:
+                    new_name = st.text_input("نام فایل خروجی:", value=grp["name"], key=f"bs_gname_{g_idx}")
+                with ec2:
+                    valid_defaults = [f for f in grp["files"] if f in all_names]
+                    new_files = st.multiselect(
+                        "عکس‌های این دسته (به ترتیب بالا به پایین):",
+                        options=all_names,
+                        default=valid_defaults,
+                        key=f"bs_gfiles_{g_idx}"
+                    )
+                with ec3:
+                    st.write("")
+                    st.write("")
+                    if st.button("🗑️ حذف دسته", key=f"bs_del_{g_idx}", width="stretch"):
+                        to_delete = g_idx
+
+                if len(new_files) > 0:
+                    st.caption(f"ترتیب: `{' ➔ '.join(new_files[:6])}{' ...' if len(new_files) > 6 else ''}`")
+                updated_groups.append({"name": new_name, "files": new_files})
+
+        if to_delete is not None:
+            updated_groups.pop(to_delete)
+            st.session_state["bs_groups"] = updated_groups
+            st.rerun()
+        else:
+            st.session_state["bs_groups"] = updated_groups
+
+        st.markdown("### ⚙️ تنظیمات چسباندن و ادیت ظاهری")
+        opt1, opt2, opt3, opt4 = st.columns(4)
+        with opt1:
+            w_mode_label = st.selectbox("تراز عرض عکس‌ها:", ["هم‌عرض با بزرگ‌ترین (max)", "هم‌عرض با کوچک‌ترین (min)", "عرض دلخواه (custom)"])
+            w_mode = "max" if "max" in w_mode_label else ("min" if "min" in w_mode_label else "custom")
+            custom_w = st.number_input("عرض دلخواه (پیکسل):", 300, 3000, 800, 50) if w_mode == "custom" else 800
+        with opt2:
+            bs_auto_trim = st.checkbox("✂️ حذف حاشیه سفید بالا/پایین هر عکس قبل از چسباندن", value=False)
+            bs_gap = st.number_input("فاصله بین عکس‌ها (پیکسل):", 0, 200, 0, 5)
+        with opt3:
+            bs_gap_hex = st.color_picker("رنگ خط/فاصله بین عکس‌ها:", "#FFFFFF")
+            bs_fmt = st.selectbox("فرمت خروجی:", ["png", "jpg", "webp"], index=0, key="bs_fmt")
+        with opt4:
+            bs_out_dir = st.text_input("📁 پوشه ذخیره در سیستم:", value=os.path.expanduser("~/Desktop/Manga_Stitched_Output"), key="bs_out_dir")
+
+        non_empty_groups = [g for g in st.session_state["bs_groups"] if len(g["files"]) > 0]
+        if non_empty_groups and st.button(f"🧩 چسباندن و ساخت {len(non_empty_groups)} فایل طولانی", type="primary", width="stretch"):
+            os.makedirs(bs_out_dir, exist_ok=True)
+            # Hex RGB to BGR tuple for OpenCV
+            rgb_g = tuple(int(bs_gap_hex.lstrip("#")[i:i+2], 16) for i in (0, 2, 4))
+            bgr_g = (rgb_g[2], rgb_g[1], rgb_g[0])
+
+            prog = st.progress(0)
+            status = st.empty()
+            stitched_results = []
+
+            for idx, grp in enumerate(non_empty_groups):
+                status.text(f"در حال چسباندن {grp['name']} ({len(grp['files'])} عکس)...")
+                imgs_bgr = []
+                for fn in grp["files"]:
+                    src_val = bs_items[fn]
+                    im = cv2.imread(src_val) if bs_is_disk else cv2.imdecode(np.asarray(bytearray(src_val), dtype=np.uint8), cv2.IMREAD_COLOR)
+                    if im is not None:
+                        imgs_bgr.append(im)
+
+                if imgs_bgr:
+                    merged = stitch_images_advanced(
+                        imgs_bgr,
+                        width_mode=w_mode,
+                        custom_width=int(custom_w),
+                        auto_trim=bs_auto_trim,
+                        gap_px=int(bs_gap),
+                        gap_color=bgr_g
+                    )
+                    mh, mw = merged.shape[:2]
+                    out_p = save_image_format(merged, os.path.join(bs_out_dir, grp["name"]), fmt=bs_fmt)
+                    stitched_results.append({"name": os.path.basename(out_p), "path": out_p, "shape": (mw, mh), "count": len(imgs_bgr)})
+                    del merged
+                del imgs_bgr
+                gc.collect()
+                prog.progress((idx + 1) / len(non_empty_groups))
+
+            st.session_state["bs_results"] = stitched_results
+            st.session_state["bs_saved_dir"] = bs_out_dir
+            status.success(f"🎉 تمام {len(stitched_results)} فایل طولانی ساخته و در `{bs_out_dir}` ذخیره شدند!")
+
+        if st.session_state.get("bs_results"):
+            bs_res = st.session_state["bs_results"]
+            st.success(f"📁 محل ذخیره: `{st.session_state.get('bs_saved_dir', '')}`")
+            zip_bs = io.BytesIO()
+            with zipfile.ZipFile(zip_bs, "w", zipfile.ZIP_DEFLATED) as zf:
+                for r in bs_res:
+                    if os.path.exists(r["path"]):
+                        zf.write(r["path"], arcname=r["name"])
+
+            st.download_button("📦 دانلود یکجای همه استریپ‌ها (ZIP)", data=zip_bs.getvalue(), file_name="stitched_strips.zip", mime="application/zip", key="dl_bs_zip")
+
+            sel_bs = st.selectbox("انتخاب استریپ برای مشاهده یا ارسال به کلینر:", range(len(bs_res)), format_func=lambda i: f"{bs_res[i]['name']} ({bs_res[i]['shape'][0]}×{bs_res[i]['shape'][1]} — {bs_res[i]['count']} عکس)")
+            r_sel = bs_res[sel_bs]
+            if os.path.exists(r_sel["path"]):
+                im_prev = cv2.imread(r_sel["path"])
+                p_c1, p_c2 = st.columns([3, 1])
+                with p_c1:
+                    st.image(cv2.cvtColor(im_prev, cv2.COLOR_BGR2RGB), caption=r_sel["name"], width="stretch")
+                with p_c2:
+                    with open(r_sel["path"], "rb") as fb:
+                        st.download_button("⬇️ دانلود این فایل", data=fb.read(), file_name=r_sel["name"], key="dl_bs_single")
+                    if st.button("⬛ ارسال این فایل به کلینر دستی", key="bs_send_clean", width="stretch"):
+                        st.session_state["manual_orig"] = im_prev.copy()
+                        st.session_state["manual_curr"] = im_prev.copy()
+                        st.session_state["manual_history"] = []
+                        st.session_state["manual_name"] = r_sel["name"]
+                        st.session_state["manual_file_id"] = f"from_bs_{r_sel['name']}"
+                        st.session_state["manual_step"] = "rect"
+                        st.session_state["manual_mask"] = None
+                        st.session_state["manual_ver"] += 1
+                        st.info("ارسال شد به «⬛ کلین دستی هوشمند»!")
+    else:
+        st.info("👆 برای شروع، تصاویر خود را آپلود کنید یا مسیر پوشه شامل عکس‌ها را وارد کنید.")

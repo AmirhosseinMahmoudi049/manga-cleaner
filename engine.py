@@ -1,3 +1,4 @@
+import re
 import os
 import io
 import gc
@@ -373,6 +374,10 @@ def auto_trim_margins(img_bgr: np.ndarray, white_thresh: int = 245, black_thresh
     return img_bgr, 0, 0
 
 
+def natural_sort_key(filename: str):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r'(\d+)', filename)]
+
+
 def stitch_images_vertically(images_bgr: list, target_width: int = 0) -> np.ndarray:
     if not images_bgr:
         return None
@@ -387,6 +392,46 @@ def stitch_images_vertically(images_bgr: list, target_width: int = 0) -> np.ndar
         else:
             resized.append(im)
     return np.vstack(resized)
+
+
+def stitch_images_advanced(
+    images_bgr: list,
+    width_mode: str = "max",
+    custom_width: int = 800,
+    auto_trim: bool = False,
+    gap_px: int = 0,
+    gap_color: tuple = (255, 255, 255)
+) -> np.ndarray:
+    if not images_bgr:
+        return None
+
+    processed = []
+    for im in images_bgr:
+        if auto_trim:
+            im, _, _ = auto_trim_margins(im)
+        processed.append(im)
+
+    if width_mode == "min":
+        tw = min(im.shape[1] for im in processed)
+    elif width_mode == "custom" and custom_width > 0:
+        tw = custom_width
+    else:
+        tw = max(im.shape[1] for im in processed)
+
+    chunks = []
+    gap_block = np.full((gap_px, tw, 3), gap_color, dtype=np.uint8) if gap_px > 0 else None
+
+    for idx, im in enumerate(processed):
+        ih, iw = im.shape[:2]
+        if iw != tw:
+            nh = max(1, int(ih * (tw / iw)))
+            interp = cv2.INTER_AREA if tw < iw else cv2.INTER_CUBIC
+            im = cv2.resize(im, (tw, nh), interpolation=interp)
+        chunks.append(im)
+        if gap_block is not None and idx < len(processed) - 1:
+            chunks.append(gap_block)
+
+    return np.vstack(chunks)
 
 
 def smart_panel_split(img_bgr: np.ndarray, target_h: int = 2000) -> list:
