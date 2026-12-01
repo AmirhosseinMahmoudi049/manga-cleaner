@@ -7,3 +7,5 @@ pytoshop>=1.2.1
 packbits>=0.6
 six>=1.16.0
 rapidocr-onnxruntime>=1.4.0
+deep-translator>=1.11.4
+requests>=2.31.0

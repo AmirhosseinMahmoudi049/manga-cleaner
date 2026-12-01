@@ -4,12 +4,14 @@ import gc
 import cv2
 import json
 import zipfile
+import requests
 import numpy as np
 import onnxruntime as ort
 from PIL import Image, ImageDraw, ImageFont
 import pytoshop
 from pytoshop.user import nested_layers
 from rapidocr_onnxruntime import RapidOCR
+from deep_translator import MyMemoryTranslator
 
 # ------------------------------------------------------------------------------
 # 1. Model Loading
@@ -514,3 +516,127 @@ def typeset_persian_boxes(img_bgr: np.ndarray, items: list, font_path: str, base
                 draw.text((lx, ly), ln, font=chosen_font, fill=text_color, direction="rtl")
 
     return cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+
+
+# ------------------------------------------------------------------------------
+# 7. OCR Bubble Grouping & Multi-Engine Translation (GTX / MyMemory / LLM API)
+# ------------------------------------------------------------------------------
+def extract_ocr_blocks_grouped(ocr_engine, img_bgr: np.ndarray, slice_h: int = 1200, overlap: int = 200) -> list:
+    """
+    Runs RapidOCR across long strips and groups nearby lines in the same bubble into coherent blocks.
+    Returns list of dicts: {x, y, w, h, text}
+    """
+    h, w = img_bgr.shape[:2]
+    raw_lines = []
+
+    if h <= 1600:
+        res, _ = ocr_engine(img_bgr)
+        if res:
+            for box, txt, score in res:
+                if score >= 0.60 and len(txt.strip()) >= 1:
+                    pts = np.array(box, dtype=np.int32)
+                    raw_lines.append({
+                        "x1": int(pts[:, 0].min()), "y1": int(pts[:, 1].min()),
+                        "x2": int(pts[:, 0].max()), "y2": int(pts[:, 1].max()),
+                        "text": txt.strip()
+                    })
+    else:
+        y = 0
+        while y < h:
+            ye = min(h, y + slice_h)
+            res, _ = ocr_engine(img_bgr[y:ye, :])
+            if res:
+                for box, txt, score in res:
+                    if score >= 0.60 and len(txt.strip()) >= 1:
+                        pts = np.array(box, dtype=np.int32)
+                        ny1, ny2 = int(pts[:, 1].min()) + y, int(pts[:, 1].max()) + y
+                        nx1, nx2 = int(pts[:, 0].min()), int(pts[:, 0].max())
+                        dup = any(abs(ex["y1"] - ny1) < 28 and ex["text"] == txt.strip() for ex in raw_lines)
+                        if not dup:
+                            raw_lines.append({"x1": nx1, "y1": ny1, "x2": nx2, "y2": ny2, "text": txt.strip()})
+            if ye == h:
+                break
+            y += slice_h - overlap
+
+    if not raw_lines:
+        return []
+
+    raw_lines.sort(key=lambda d: (d["y1"], d["x1"]))
+    groups = []
+    for ln in raw_lines:
+        placed = False
+        lh = max(12, ln["y2"] - ln["y1"])
+        for grp in reversed(groups):
+            # Merge if horizontally overlapping/close and vertically close (within 1.6x line height)
+            v_gap = ln["y1"] - grp["y2"]
+            h_overlap = min(ln["x2"], grp["x2"]) - max(ln["x1"], grp["x1"])
+            h_dist = -h_overlap
+            if -lh <= v_gap <= max(35, int(lh * 1.6)) and h_dist <= 80:
+                grp["x1"] = min(grp["x1"], ln["x1"])
+                grp["y1"] = min(grp["y1"], ln["y1"])
+                grp["x2"] = max(grp["x2"], ln["x2"])
+                grp["y2"] = max(grp["y2"], ln["y2"])
+                grp["text"] = grp["text"] + " " + ln["text"]
+                placed = True
+                break
+        if not placed:
+            groups.append(dict(ln))
+
+    return [
+        {"x": g["x1"], "y": g["y1"], "w": g["x2"] - g["x1"], "h": g["y2"] - g["y1"], "text": g["text"]}
+        for g in groups
+    ]
+
+
+def translate_text_to_persian(
+    text: str,
+    src_lang: str = "auto",
+    engine_mode: str = "google_gtx",
+    api_key: str = "",
+    api_base: str = "https://api.openai.com/v1",
+    model_name: str = "gpt-4o-mini"
+) -> str:
+    txt = text.strip()
+    if not txt:
+        return ""
+
+    if engine_mode == "llm" and api_key.strip():
+        url = api_base.rstrip("/") + "/chat/completions"
+        headers = {"Authorization": f"Bearer {api_key.strip()}", "Content-Type": "application/json"}
+        payload = {
+            "model": model_name.strip() or "gpt-4o-mini",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "You are an expert Persian manhwa/manga translator. Translate the given dialogue into natural, fluent, conversational Persian suitable for comic speech bubbles. Output ONLY the Persian translation without any extra notes."
+                },
+                {"role": "user", "content": txt}
+            ],
+            "temperature": 0.3
+        }
+        try:
+            r = requests.post(url, headers=headers, json=payload, timeout=25)
+            if r.status_code == 200:
+                return r.json()["choices"][0]["message"]["content"].strip()
+        except Exception:
+            pass
+
+    if engine_mode in ("google_gtx", "auto"):
+        try:
+            r = requests.get(
+                "https://translate.googleapis.com/translate_a/single",
+                params={"client": "gtx", "sl": src_lang, "tl": "fa", "dt": "t", "q": txt},
+                timeout=10
+            )
+            if r.status_code == 200:
+                data = r.json()
+                return "".join(seg[0] for seg in data[0] if seg[0]).strip()
+        except Exception:
+            pass
+
+    # Fallback to MyMemory
+    mm_src = {"auto": "en-US", "en": "en-US", "ko": "ko-KR", "ja": "ja-JP"}.get(src_lang, "en-US")
+    try:
+        return MyMemoryTranslator(source=mm_src, target="fa-IR").translate(txt)
+    except Exception as e:
+        return f"[خطا در ترجمه: {e}]"

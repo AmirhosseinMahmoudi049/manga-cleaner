@@ -25,6 +25,8 @@ from engine import (
     enhance_image_dejpeg,
     get_available_persian_fonts,
     typeset_persian_boxes,
+    extract_ocr_blocks_grouped,
+    translate_text_to_persian,
 )
 
 # 1. Page Configuration
@@ -116,6 +118,7 @@ mode = st.radio(
         "✂️ برش، چسباندن و تقسیم امن",
         "🚀 خط تولید یک‌کلیکی چپتر",
         "💬 دستیار تایپ‌ست فارسی",
+        "🌍 ترجمه هوشمند (فقط ترجمه)",
     ],
     horizontal=True,
     label_visibility="collapsed"
@@ -709,7 +712,7 @@ elif mode.startswith("🚀"):
 # ==============================================================================
 # TAB 5: PERSIAN AUTO-TYPESET ASSISTANT
 # ==============================================================================
-else:
+elif mode.startswith("💬"):
     st.subheader("💬 دستیار تایپ‌ست خودکار فارسی")
     st.info("روی تصویر کلین‌شده مستطیل بکشید تا جای حباب‌ها مشخص شود، سپس متن فارسی هر کادر را وارد کنید تا با فونت مانهوا به صورت خودکار وسط کادر چیده شود و خروجی لایه‌باز PSD بگیرید!")
 
@@ -788,3 +791,170 @@ else:
                     st.download_button(label="🎨 دانلود لایه‌باز (PSD)", data=psd_ts, file_name=f"typeset_{os.path.splitext(tname)[0]}.psd", mime="image/vnd.adobe.photoshop", key="dl_ts_psd")
     else:
         st.info("👆 یک تصویر کلین‌شده آپلود کنید یا از تب اول بیاورید، سپس روی حباب‌ها کادر بکشید و دکمه آبی بالای تصویر را بزنید تا باکس‌های تایپ فارسی ظاهر شوند.")
+
+
+# ==============================================================================
+# TAB 6: TRANSLATION ONLY (IMAGES OR TEXT/SCRIPT -> NATURAL PERSIAN)
+# ==============================================================================
+else:
+    st.subheader("🌍 مترجم هوشمند مانهوا و مانگا (بدون نیاز به کلین)")
+    st.info("عکس‌های خام را بدهید تا خودکار دیالوگ‌ها را بخواند و به فارسی ترجمه کند، یا متن/فایل `dialogue_script.txt` را برای ترجمه یک‌جا وارد کنید!")
+
+    tr_c1, tr_c2 = st.columns([2, 1])
+    with tr_c2:
+        src_lang_opt = st.selectbox(
+            "زبان متن اصلی:",
+            ["تشخیص خودکار (auto)", "انگلیسی (en)", "کره‌ای (ko)", "ژاپنی (ja)"]
+        )
+        src_code = src_lang_opt.split("(")[1].rstrip(")")
+
+        tr_engine_opt = st.selectbox(
+            "موتور ترجمه:",
+            [
+                "⚡ ترجمه رایگان سریع (Google GTX + MyMemory)",
+                "🆓 MyMemory Translator",
+                "🧠 هوش مصنوعی حرفه‌ای (API Key دلخواه)"
+            ]
+        )
+        if tr_engine_opt.startswith("⚡"):
+            eng_mode = "google_gtx"
+        elif tr_engine_opt.startswith("🆓"):
+            eng_mode = "mymemory"
+        else:
+            eng_mode = "llm"
+
+        api_key = ""
+        api_base = "https://api.openai.com/v1"
+        model_name = "gpt-4o-mini"
+        if eng_mode == "llm":
+            api_key = st.text_input("API Key:", type="password")
+            api_base = st.text_input("Base URL:", value="https://api.openai.com/v1")
+            model_name = st.text_input("Model Name:", value="gpt-4o-mini")
+
+    with tr_c1:
+        tr_input_mode = st.radio(
+            "نوع ورودی برای ترجمه:",
+            ["🖼️ استخراج و ترجمه مستقیم از عکس‌ها", "📂 ترجمه مستقیم از پوشه عکس‌ها", "📝 ترجمه متن خام یا فایل dialogue_script.txt"],
+            horizontal=True
+        )
+
+    # --- SUBMODE A & B: Images / Folder ---
+    if tr_input_mode.startswith("🖼️") or tr_input_mode.startswith("📂"):
+        tr_items = []
+        if tr_input_mode.startswith("🖼️"):
+            tr_files = st.file_uploader("تصاویر خام مانهوا را آپلود کنید:", type=["jpg", "jpeg", "png", "webp"], accept_multiple_files=True, key="tr_img_up")
+            if tr_files:
+                for f in tr_files:
+                    tr_items.append((f.name, lambda uf=f: cv2.imdecode(np.asarray(bytearray(uf.read()), dtype=np.uint8), cv2.IMREAD_COLOR)))
+        else:
+            tr_dir = st.text_input("مسیر پوشه عکس‌های خام:", value="/home/amirhossein/Downloads/Telegram Desktop/Horrible test (3)", key="tr_dir_in")
+            if tr_dir and os.path.isdir(tr_dir):
+                dfs = [f for f in sorted(os.listdir(tr_dir)) if f.lower().endswith(('.jpg', '.jpeg', '.png', '.webp'))]
+                st.caption(f"📂 تعداد **{len(dfs)}** تصویر در پوشه پیدا شد.")
+                for df in dfs:
+                    p = os.path.join(tr_dir, df)
+                    tr_items.append((df, lambda path=p: cv2.imread(path)))
+
+        if tr_items and st.button(f"🌍 استخراج و ترجمه {len(tr_items)} تصویر", type="primary", width="stretch"):
+            prog = st.progress(0)
+            status = st.empty()
+            translated_pages = []
+
+            for idx, (fname, loader) in enumerate(tr_items):
+                status.text(f"در حال خواندن و ترجمه {fname} ({idx+1}/{len(tr_items)})...")
+                img_bgr = loader()
+                if img_bgr is None:
+                    continue
+                blocks = extract_ocr_blocks_grouped(ocr_engine, img_bgr)
+                page_rows = []
+                for b in blocks:
+                    fa_txt = translate_text_to_persian(
+                        b["text"], src_lang=src_code, engine_mode=eng_mode,
+                        api_key=api_key, api_base=api_base, model_name=model_name
+                    )
+                    page_rows.append({"orig": b["text"], "fa": fa_txt, "box": b})
+                translated_pages.append({"file": fname, "rows": page_rows})
+                del img_bgr
+                gc.collect()
+                prog.progress((idx + 1) / len(tr_items))
+
+            st.session_state["tr_pages_result"] = translated_pages
+            status.success("🎉 استخراج و ترجمه تمام صفحات انجام شد!")
+
+        if st.session_state.get("tr_pages_result"):
+            tr_res = st.session_state["tr_pages_result"]
+            bilingual_lines = []
+            fa_only_lines = []
+
+            for pg_idx, pg in enumerate(tr_res):
+                st.markdown(f"### 📄 `{pg['file']}` ({len(pg['rows'])} دیالوگ)")
+                bilingual_lines.append(f"=== {pg['file']} ===")
+                fa_only_lines.append(f"=== {pg['file']} ===")
+                if not pg["rows"]:
+                    st.caption("متنی در این صفحه یافت نشد.")
+                for r_idx, row in enumerate(pg["rows"], 1):
+                    col_orig, col_fa = st.columns(2)
+                    with col_orig:
+                        st.text_input(f"اصلی [{r_idx}]", value=row["orig"], key=f"tr_o_{pg_idx}_{r_idx}", disabled=True)
+                    with col_fa:
+                        edited_fa = st.text_input(f"ترجمه فارسی [{r_idx}]", value=row["fa"], key=f"tr_f_{pg_idx}_{r_idx}")
+                    bilingual_lines.append(f"[{r_idx}] {row['orig']}\n    -> {edited_fa}")
+                    fa_only_lines.append(f"[{r_idx}] {edited_fa}")
+                bilingual_lines.append("")
+                fa_only_lines.append("")
+                st.markdown("---")
+
+            d1, d2 = st.columns(2)
+            with d1:
+                st.download_button(
+                    "⬇️ دانلود ترجمه فارسی (translated_fa.txt)",
+                    data="\n".join(fa_only_lines).encode("utf-8"),
+                    file_name="translated_fa.txt",
+                    mime="text/plain",
+                    key="dl_tr_fa_only"
+                )
+            with d2:
+                st.download_button(
+                    "⬇️ دانلود فایل دوزبانه (bilingual_script.txt)",
+                    data="\n".join(bilingual_lines).encode("utf-8"),
+                    file_name="bilingual_script.txt",
+                    mime="text/plain",
+                    key="dl_tr_bi"
+                )
+
+    # --- SUBMODE C: Raw Text or Script File ---
+    else:
+        up_txt = st.file_uploader("آپلود فایل dialogue_script.txt (اختیاری):", type=["txt"], key="tr_txt_up")
+        default_txt = ""
+        if up_txt is not None:
+            default_txt = up_txt.read().decode("utf-8", errors="ignore")
+
+        raw_text_in = st.text_area("متن یا اسکریپت خود را اینجا وارد کنید (هر خط یا هر دیالوگ جدا):", value=default_txt, height=220)
+        if raw_text_in.strip() and st.button("🌍 ترجمه متن به فارسی", type="primary", width="stretch"):
+            lines = [ln for ln in raw_text_in.splitlines()]
+            out_lines = []
+            prog = st.progress(0)
+            for i, ln in enumerate(lines):
+                s = ln.strip()
+                if not s or (s.startswith("===") and s.endswith("===")):
+                    out_lines.append(ln)
+                else:
+                    fa = translate_text_to_persian(
+                        s, src_lang=src_code, engine_mode=eng_mode,
+                        api_key=api_key, api_base=api_base, model_name=model_name
+                    )
+                    out_lines.append(fa)
+                prog.progress((i + 1) / len(lines))
+
+            final_tr = "\n".join(out_lines)
+            st.session_state["tr_text_out"] = final_tr
+
+        if st.session_state.get("tr_text_out"):
+            st.text_area("ترجمه فارسی آماده (قابل کپی و ویرایش):", value=st.session_state["tr_text_out"], height=260)
+            st.download_button(
+                "⬇️ دانلود فایل ترجمه (translated_fa.txt)",
+                data=st.session_state["tr_text_out"].encode("utf-8"),
+                file_name="translated_fa.txt",
+                mime="text/plain",
+                key="dl_tr_raw_txt"
+            )
