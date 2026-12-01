@@ -104,13 +104,28 @@ for k, v in [
     ("crop_ver", 0),
     ("ts_ver", 0),
     ("ts_boxes", []),
+    ("pipeline_files", []),
+    ("pipeline_script", ""),
+    ("pipeline_fa_lines", []),
 ]:
     if k not in st.session_state:
         st.session_state[k] = v
 
+if st.session_state.get("pending_mode"):
+    st.session_state["active_mode"] = st.session_state.pop("pending_mode")
+
 # Header
 st.markdown('<div class="main-title">🎨 استودیو کامل کلین، برش و تایپ‌ست مانهوا (Pipeline Pro)</div>', unsafe_allow_html=True)
 st.markdown(f'<div class="sub-title">خط تولید یکپارچه از فایل خام تا چپتر آماده انتشار • موتور فعال: {active_provider.replace("ExecutionProvider", "")}</div>', unsafe_allow_html=True)
+
+if st.session_state["pipeline_files"]:
+    pb1, pb2 = st.columns([5, 1])
+    with pb1:
+        st.info(f"🔗 **صف پایپ‌لاین فعال:** **{len(st.session_state['pipeline_files'])} فایل** از مرحله قبل آماده استفاده در سایر تب‌هاست.")
+    with pb2:
+        if st.button("✖️ خالی کردن صف", key="clear_pipe_q", width="stretch"):
+            st.session_state["pipeline_files"] = []
+            st.rerun()
 
 mode = st.radio(
     "انتخاب بخش:",
@@ -124,7 +139,8 @@ mode = st.radio(
         "🧩 ترکیب و دسته‌بندی (Batch Stitch)",
     ],
     horizontal=True,
-    label_visibility="collapsed"
+    label_visibility="collapsed",
+    key="active_mode"
 )
 
 st.markdown("---")
@@ -255,6 +271,25 @@ if mode.startswith("⬛"):
                 sp = os.path.join(out_d, f"cleaned_{fname}")
                 cv2.imwrite(sp, curr_bgr)
                 st.success(f"✅ ذخیره شد: `{sp}`")
+
+        p_nav1, p_nav2 = st.columns(2)
+        with p_nav1:
+            if st.button("💬 ارسال به تایپ‌ست فارسی ➔", key="man_to_ts", width="stretch"):
+                st.session_state["ts_img"] = curr_bgr.copy()
+                st.session_state["ts_name"] = f"cleaned_{fname}"
+                st.session_state["ts_file_id"] = f"from_man_{st.session_state['manual_ver']}"
+                st.session_state["ts_boxes"] = []
+                st.session_state["ts_ver"] += 1
+                st.session_state["pending_mode"] = "💬 دستیار تایپ‌ست فارسی"
+                st.rerun()
+        with p_nav2:
+            if st.button("✂️ ارسال به برش و کراپ ➔", key="man_to_crop", width="stretch"):
+                st.session_state["crop_img"] = curr_bgr.copy()
+                st.session_state["crop_name"] = f"cleaned_{fname}"
+                st.session_state["crop_file_id"] = f"from_man_{st.session_state['manual_ver']}"
+                st.session_state["crop_ver"] += 1
+                st.session_state["pending_mode"] = "✂️ برش، چسباندن و تقسیم امن"
+                st.rerun()
     else:
         st.info("👆 برای شروع یک تصویر آپلود کنید تا جریان ۳ مرحله‌ای کلین دقیق را انجام دهید.")
 
@@ -265,9 +300,13 @@ if mode.startswith("⬛"):
 elif mode.startswith("🤖"):
     c_left, c_right = st.columns([2, 1])
     with c_left:
-        src_type = st.radio("منبع فایل‌ها:", ["📤 آپلود از مرورگر", "📂 خواندن مستقیم از پوشه روی سیستم (پیشنهادی برای ۸۰+ فایل)"], horizontal=True)
+        src_opts = ["📤 آپلود از مرورگر", "📂 خواندن مستقیم از پوشه روی سیستم (پیشنهادی برای ۸۰+ فایل)"]
+        if st.session_state["pipeline_files"]:
+            src_opts.insert(0, f"🔗 خروجی مرحله قبل ({len(st.session_state['pipeline_files'])} فایل)")
+        src_type = st.radio("منبع فایل‌ها:", src_opts, horizontal=True)
         auto_files = None
         local_in_dir = ""
+        use_pipe_auto = src_type.startswith("🔗")
         if src_type.startswith("📤"):
             auto_files = st.file_uploader(
                 "تصاویر را بکشید یا انتخاب کنید (JPG, PNG, WebP):",
@@ -275,7 +314,7 @@ elif mode.startswith("🤖"):
                 accept_multiple_files=True,
                 key="auto_uploader"
             )
-        else:
+        elif src_type.startswith("📂"):
             local_in_dir = st.text_input("مسیر پوشه خام روی سیستم:", value="/home/amirhossein/Downloads/Telegram Desktop/Horrible test (3)")
 
     with c_right:
@@ -297,11 +336,15 @@ elif mode.startswith("🤖"):
 
     # Gather input pairs (name, loader_fn)
     work_items = []
-    if auto_files:
+    if use_pipe_auto:
+        for pf in st.session_state["pipeline_files"]:
+            if os.path.exists(pf["path"]):
+                work_items.append((pf["name"], lambda path=pf["path"]: cv2.imread(path)))
+    elif auto_files:
         for uf in auto_files:
             work_items.append((uf.name, lambda f=uf: cv2.imdecode(np.asarray(bytearray(f.read()), dtype=np.uint8), cv2.IMREAD_COLOR)))
     elif local_in_dir and os.path.isdir(local_in_dir):
-        disk_files = [f for f in sorted(os.listdir(local_in_dir)) if f.lower().endswith(('.jpg', '.jpeg', '.png', '.webp'))]
+        disk_files = [f for f in sorted(os.listdir(local_in_dir), key=natural_sort_key) if f.lower().endswith(('.jpg', '.jpeg', '.png', '.webp'))]
         st.caption(f"📂 تعداد **{len(disk_files)}** فایل تصویر در پوشه شناسایی شد.")
         for df in disk_files:
             p = os.path.join(local_in_dir, df)
@@ -396,9 +439,28 @@ elif mode.startswith("🤖"):
         if os.path.exists(txt_p):
             with open(txt_p, "r", encoding="utf-8") as f:
                 script_txt = f.read()
-            with st.expander("📝 مشاهده و دانلود متن دیالوگ‌های استخراج‌شده (برای مترجم)"):
+            with st.expander("📝 مشاهده، دانلود یا ارسال متن دیالوگ‌ها به مترجم"):
                 st.text_area("متن دیالوگ‌ها:", script_txt, height=220)
-                st.download_button("⬇️ دانلود فایل dialogue_script.txt", data=script_txt.encode("utf-8"), file_name="dialogue_script.txt", mime="text/plain")
+                sc_b1, sc_b2 = st.columns(2)
+                with sc_b1:
+                    st.download_button("⬇️ دانلود فایل dialogue_script.txt", data=script_txt.encode("utf-8"), file_name="dialogue_script.txt", mime="text/plain")
+                with sc_b2:
+                    if st.button("🌍 ارسال این دیالوگ‌ها به تب ترجمه ➔", key="auto_to_tr", width="stretch"):
+                        st.session_state["pipeline_script"] = script_txt
+                        st.session_state["pending_mode"] = "🌍 ترجمه هوشمند (فقط ترجمه)"
+                        st.rerun()
+
+        # Quick pipeline handoff for cleaned images
+        hp_c1, hp_c2 = st.columns(2)
+        with hp_c1:
+            if st.button("🧩 ارسال فایل‌های کلین‌شده به «ترکیب و دسته‌بندی» ➔", key="auto_to_bs", width="stretch"):
+                st.session_state["pipeline_files"] = [{"name": f"cleaned_{r['name']}", "path": r["out_path"]} for r in all_res if os.path.exists(r["out_path"])]
+                st.session_state["pending_mode"] = "🧩 ترکیب و دسته‌بندی (Batch Stitch)"
+                st.rerun()
+        with hp_c2:
+            if st.button("✂️ ارسال فایل‌های کلین‌شده به صف پایپ‌لاین", key="auto_set_pipe", width="stretch"):
+                st.session_state["pipeline_files"] = [{"name": f"cleaned_{r['name']}", "path": r["out_path"]} for r in all_res if os.path.exists(r["out_path"])]
+                st.success("✅ فایل‌های کلین‌شده در صف پایپ‌لاین قرار گرفتند!")
 
         if len(all_res) > 5:
             preview_idx = st.selectbox("انتخاب صفحه برای پیش‌نمایش:", range(len(all_res)), format_func=lambda i: f"{i+1}. {all_res[i]['name']}")
@@ -615,7 +677,21 @@ elif mode.startswith("✂️"):
                         zf.write(sp, arcname=os.path.basename(sp))
 
                 st.success(f"✅ به **{len(parts)} قطعه امن** تقسیم شد و در `{split_dir}` ذخیره گردید!")
+                st.session_state["split_saved_items"] = [{"name": os.path.basename(sp), "path": sp} for sp in saved_paths]
                 st.download_button("📦 دانلود قطعات (ZIP)", data=zip_s.getvalue(), file_name="panel_safe_split.zip", mime="application/zip", key="dl_safe_split")
+
+        if st.session_state.get("split_saved_items"):
+            sp1, sp2 = st.columns(2)
+            with sp1:
+                if st.button("🤖 ارسال این قطعات به کلین خودکار ➔", key="split_to_auto", width="stretch"):
+                    st.session_state["pipeline_files"] = st.session_state["split_saved_items"]
+                    st.session_state["pending_mode"] = "🤖 کلین خودکار + اسکریپت مترجم"
+                    st.rerun()
+            with sp2:
+                if st.button("🌍 ارسال این قطعات به مترجم ➔", key="split_to_tr", width="stretch"):
+                    st.session_state["pipeline_files"] = st.session_state["split_saved_items"]
+                    st.session_state["pending_mode"] = "🌍 ترجمه هوشمند (فقط ترجمه)"
+                    st.rerun()
 
 
 # ==============================================================================
@@ -835,16 +911,25 @@ elif mode.startswith("🌍"):
             model_name = st.text_input("Model Name:", value="gpt-4o-mini")
 
     with tr_c1:
+        tr_opts = ["🖼️ استخراج و ترجمه مستقیم از عکس‌ها", "📂 ترجمه مستقیم از پوشه عکس‌ها", "📝 ترجمه متن خام یا فایل dialogue_script.txt"]
+        if st.session_state["pipeline_files"]:
+            tr_opts.insert(0, f"🔗 خروجی مرحله قبل ({len(st.session_state['pipeline_files'])} فایل)")
+        default_tr_idx = len(tr_opts) - 1 if st.session_state.get("pipeline_script") else 0
         tr_input_mode = st.radio(
             "نوع ورودی برای ترجمه:",
-            ["🖼️ استخراج و ترجمه مستقیم از عکس‌ها", "📂 ترجمه مستقیم از پوشه عکس‌ها", "📝 ترجمه متن خام یا فایل dialogue_script.txt"],
+            tr_opts,
+            index=default_tr_idx,
             horizontal=True
         )
 
-    # --- SUBMODE A & B: Images / Folder ---
-    if tr_input_mode.startswith("🖼️") or tr_input_mode.startswith("📂"):
+    # --- SUBMODE A & B: Images / Folder / Pipeline ---
+    if tr_input_mode.startswith("🖼️") or tr_input_mode.startswith("📂") or tr_input_mode.startswith("🔗"):
         tr_items = []
-        if tr_input_mode.startswith("🖼️"):
+        if tr_input_mode.startswith("🔗"):
+            for pf in st.session_state["pipeline_files"]:
+                if os.path.exists(pf["path"]):
+                    tr_items.append((pf["name"], lambda path=pf["path"]: cv2.imread(path)))
+        elif tr_input_mode.startswith("🖼️"):
             tr_files = st.file_uploader("تصاویر خام مانهوا را آپلود کنید:", type=["jpg", "jpeg", "png", "webp"], accept_multiple_files=True, key="tr_img_up")
             if tr_files:
                 for f in tr_files:
@@ -852,7 +937,7 @@ elif mode.startswith("🌍"):
         else:
             tr_dir = st.text_input("مسیر پوشه عکس‌های خام:", value="/home/amirhossein/Downloads/Telegram Desktop/Horrible test (3)", key="tr_dir_in")
             if tr_dir and os.path.isdir(tr_dir):
-                dfs = [f for f in sorted(os.listdir(tr_dir)) if f.lower().endswith(('.jpg', '.jpeg', '.png', '.webp'))]
+                dfs = [f for f in sorted(os.listdir(tr_dir), key=natural_sort_key) if f.lower().endswith(('.jpg', '.jpeg', '.png', '.webp'))]
                 st.caption(f"📂 تعداد **{len(dfs)}** تصویر در پوشه پیدا شد.")
                 for df in dfs:
                     p = os.path.join(tr_dir, df)
@@ -928,7 +1013,7 @@ elif mode.startswith("🌍"):
     # --- SUBMODE C: Raw Text or Script File ---
     else:
         up_txt = st.file_uploader("آپلود فایل dialogue_script.txt (اختیاری):", type=["txt"], key="tr_txt_up")
-        default_txt = ""
+        default_txt = st.session_state.get("pipeline_script", "")
         if up_txt is not None:
             default_txt = up_txt.read().decode("utf-8", errors="ignore")
 
@@ -972,11 +1057,19 @@ else:
 
     bs_c1, bs_c2 = st.columns([2, 1])
     with bs_c1:
-        bs_src = st.radio("منبع تصاویر:", ["📤 آپلود دسته‌ای از مرورگر", "📂 خواندن از پوشه سیستم (پیشنهادی برای ۱۰۰+ عکس)"], horizontal=True, key="bs_src")
+        bs_opts = ["📤 آپلود دسته‌ای از مرورگر", "📂 خواندن از پوشه سیستم (پیشنهادی برای ۱۰۰+ عکس)"]
+        if st.session_state["pipeline_files"]:
+            bs_opts.insert(0, f"🔗 خروجی مرحله قبل ({len(st.session_state['pipeline_files'])} فایل)")
+        bs_src = st.radio("منبع تصاویر:", bs_opts, horizontal=True, key="bs_src")
         bs_items = {}  # name -> bytes or disk path
         bs_is_disk = False
 
-        if bs_src.startswith("📤"):
+        if bs_src.startswith("🔗"):
+            bs_is_disk = True
+            for pf in st.session_state["pipeline_files"]:
+                if os.path.exists(pf["path"]):
+                    bs_items[pf["name"]] = pf["path"]
+        elif bs_src.startswith("📤"):
             bs_files = st.file_uploader("تصاویر را انتخاب کنید:", type=["jpg", "jpeg", "png", "webp"], accept_multiple_files=True, key="bs_up")
             if bs_files:
                 for f in sorted(bs_files, key=lambda x: natural_sort_key(x.name)):
@@ -1129,6 +1222,18 @@ else:
 
             st.download_button("📦 دانلود یکجای همه استریپ‌ها (ZIP)", data=zip_bs.getvalue(), file_name="stitched_strips.zip", mime="application/zip", key="dl_bs_zip")
 
+            bs_p1, bs_p2 = st.columns(2)
+            with bs_p1:
+                if st.button("🤖 ارسال همه استریپ‌ها به کلین خودکار ➔", key="bs_all_to_auto", width="stretch"):
+                    st.session_state["pipeline_files"] = [{"name": r["name"], "path": r["path"]} for r in bs_res if os.path.exists(r["path"])]
+                    st.session_state["pending_mode"] = "🤖 کلین خودکار + اسکریپت مترجم"
+                    st.rerun()
+            with bs_p2:
+                if st.button("🌍 ارسال همه استریپ‌ها به مترجم ➔", key="bs_all_to_tr", width="stretch"):
+                    st.session_state["pipeline_files"] = [{"name": r["name"], "path": r["path"]} for r in bs_res if os.path.exists(r["path"])]
+                    st.session_state["pending_mode"] = "🌍 ترجمه هوشمند (فقط ترجمه)"
+                    st.rerun()
+
             sel_bs = st.selectbox("انتخاب استریپ برای مشاهده یا ارسال به کلینر:", range(len(bs_res)), format_func=lambda i: f"{bs_res[i]['name']} ({bs_res[i]['shape'][0]}×{bs_res[i]['shape'][1]} — {bs_res[i]['count']} عکس)")
             r_sel = bs_res[sel_bs]
             if os.path.exists(r_sel["path"]):
@@ -1139,7 +1244,7 @@ else:
                 with p_c2:
                     with open(r_sel["path"], "rb") as fb:
                         st.download_button("⬇️ دانلود این فایل", data=fb.read(), file_name=r_sel["name"], key="dl_bs_single")
-                    if st.button("⬛ ارسال این فایل به کلینر دستی", key="bs_send_clean", width="stretch"):
+                    if st.button("⬛ ارسال این فایل به کلینر دستی ➔", key="bs_send_clean", width="stretch"):
                         st.session_state["manual_orig"] = im_prev.copy()
                         st.session_state["manual_curr"] = im_prev.copy()
                         st.session_state["manual_history"] = []
@@ -1148,6 +1253,7 @@ else:
                         st.session_state["manual_step"] = "rect"
                         st.session_state["manual_mask"] = None
                         st.session_state["manual_ver"] += 1
-                        st.info("ارسال شد به «⬛ کلین دستی هوشمند»!")
+                        st.session_state["pending_mode"] = "⬛ کلین دستی هوشمند"
+                        st.rerun()
     else:
         st.info("👆 برای شروع، تصاویر خود را آپلود کنید یا مسیر پوشه شامل عکس‌ها را وارد کنید.")
