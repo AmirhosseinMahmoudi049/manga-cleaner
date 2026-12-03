@@ -685,3 +685,96 @@ def translate_text_to_persian(
         return MyMemoryTranslator(source=mm_src, target="fa-IR").translate(txt)
     except Exception as e:
         return f"[خطا در ترجمه: {e}]"
+
+
+def translate_text_with_gemini(text: str, api_key: str, model_name: str = "gemini-3.5-flash-lite") -> str:
+    txt = text.strip()
+    if not txt or not api_key.strip():
+        return ""
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key.strip()}"
+    payload = {
+        "contents": [{
+            "parts": [{
+                "text": (
+                    "You are an expert Persian manhwa/manga translator. Translate the following comic dialogue into natural, "
+                    "fluent, conversational Persian suitable for speech bubbles. Output ONLY the Persian translation without any explanation.\n\n"
+                    f"{txt}"
+                )
+            }]
+        }],
+        "generationConfig": {"temperature": 0.2}
+    }
+    try:
+        r = requests.post(url, json=payload, timeout=25)
+        if r.status_code == 200:
+            return r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+    except Exception:
+        pass
+    return translate_text_to_persian(txt, engine_mode="google_gtx")
+
+
+def translate_image_with_gemini(img_bgr: np.ndarray, api_key: str, model_name: str = "gemini-3.5-flash-lite", src_lang: str = "auto") -> list:
+    """
+    Uses Gemini Vision directly on the manga page (slicing tall strips if needed)
+    to extract and translate all dialogues top-to-bottom into natural Persian.
+    Returns list of dicts: [{"orig": "...", "fa": "..."}]
+    """
+    import base64 as _b64
+    h, w = img_bgr.shape[:2]
+    slices = []
+    if h <= 3500:
+        slices.append(img_bgr)
+    else:
+        y = 0
+        while y < h:
+            ye = min(h, y + 3200)
+            slices.append(img_bgr[y:ye, :])
+            if ye == h:
+                break
+            y += 3000
+
+    all_rows = []
+    lang_hint = "English, Korean, or Japanese" if src_lang == "auto" else src_lang
+    prompt = (
+        f"You are an expert Persian manhwa/manga translator. Read all speech bubbles, narration boxes, and important SFX "
+        f"in this comic image from TOP to BOTTOM (in {lang_hint}). "
+        "Translate each dialogue into natural, fluent, conversational Persian suitable for a comic speech bubble. "
+        'Return ONLY a valid JSON array of objects with keys "orig" and "fa", e.g.: '
+        '[{"orig": "Wake up!", "fa": "بیدار شو!"}]. '
+        "If there is no text, return []."
+    )
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key.strip()}"
+    for sl in slices:
+        ok, buf = cv2.imencode(".jpg", sl, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        if not ok:
+            continue
+        b64_img = _b64.b64encode(buf.tobytes()).decode("utf-8")
+        payload = {
+            "contents": [{
+                "parts": [
+                    {"text": prompt},
+                    {"inline_data": {"mime_type": "image/jpeg", "data": b64_img}}
+                ]
+            }],
+            "generationConfig": {
+                "temperature": 0.2,
+                "response_mime_type": "application/json"
+            }
+        }
+        try:
+            r = requests.post(url, json=payload, timeout=45)
+            if r.status_code == 200:
+                raw_txt = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+                items = json.loads(raw_txt)
+                if isinstance(items, list):
+                    for it in items:
+                        if isinstance(it, dict) and (it.get("orig") or it.get("fa")):
+                            all_rows.append({
+                                "orig": str(it.get("orig", "")).strip(),
+                                "fa": str(it.get("fa", "")).strip()
+                            })
+        except Exception:
+            pass
+
+    return all_rows

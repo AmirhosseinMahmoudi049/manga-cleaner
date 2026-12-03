@@ -27,6 +27,8 @@ from engine import (
     typeset_persian_boxes,
     extract_ocr_blocks_grouped,
     translate_text_to_persian,
+    translate_text_with_gemini,
+    translate_image_with_gemini,
     natural_sort_key,
     stitch_images_advanced,
 )
@@ -890,12 +892,15 @@ elif mode.startswith("🌍"):
         tr_engine_opt = st.selectbox(
             "موتور ترجمه:",
             [
+                "💎 Gemini Vision (هوش مصنوعی جمینای - پیشنهادی)",
                 "⚡ ترجمه رایگان سریع (Google GTX + MyMemory)",
                 "🆓 MyMemory Translator",
-                "🧠 هوش مصنوعی حرفه‌ای (API Key دلخواه)"
+                "🧠 هوش مصنوعی OpenAI-Compatible"
             ]
         )
-        if tr_engine_opt.startswith("⚡"):
+        if tr_engine_opt.startswith("💎"):
+            eng_mode = "gemini"
+        elif tr_engine_opt.startswith("⚡"):
             eng_mode = "google_gtx"
         elif tr_engine_opt.startswith("🆓"):
             eng_mode = "mymemory"
@@ -904,8 +909,13 @@ elif mode.startswith("🌍"):
 
         api_key = ""
         api_base = "https://api.openai.com/v1"
-        model_name = "gpt-4o-mini"
-        if eng_mode == "llm":
+        model_name = "gemini-3.5-flash-lite"
+        if eng_mode == "gemini":
+            key_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".gemini_key")
+            saved_key = open(key_file).read().strip() if os.path.exists(key_file) else ""
+            api_key = st.text_input("Gemini API Key:", value=saved_key, type="password")
+            model_name = st.selectbox("مدل Gemini:", ["gemini-3.5-flash-lite", "gemini-3.8-flash"], index=0)
+        elif eng_mode == "llm":
             api_key = st.text_input("API Key:", type="password")
             api_base = st.text_input("Base URL:", value="https://api.openai.com/v1")
             model_name = st.text_input("Model Name:", value="gpt-4o-mini")
@@ -953,14 +963,17 @@ elif mode.startswith("🌍"):
                 img_bgr = loader()
                 if img_bgr is None:
                     continue
-                blocks = extract_ocr_blocks_grouped(ocr_engine, img_bgr)
-                page_rows = []
-                for b in blocks:
-                    fa_txt = translate_text_to_persian(
-                        b["text"], src_lang=src_code, engine_mode=eng_mode,
-                        api_key=api_key, api_base=api_base, model_name=model_name
-                    )
-                    page_rows.append({"orig": b["text"], "fa": fa_txt, "box": b})
+                if eng_mode == "gemini" and api_key.strip():
+                    page_rows = translate_image_with_gemini(img_bgr, api_key=api_key, model_name=model_name, src_lang=src_code)
+                else:
+                    blocks = extract_ocr_blocks_grouped(ocr_engine, img_bgr)
+                    page_rows = []
+                    for b in blocks:
+                        fa_txt = translate_text_to_persian(
+                            b["text"], src_lang=src_code, engine_mode=eng_mode,
+                            api_key=api_key, api_base=api_base, model_name=model_name
+                        )
+                        page_rows.append({"orig": b["text"], "fa": fa_txt, "box": b})
                 translated_pages.append({"file": fname, "rows": page_rows})
                 del img_bgr
                 gc.collect()
@@ -1063,10 +1076,13 @@ elif mode.startswith("🌍"):
                 if not s or (s.startswith("===") and s.endswith("===")):
                     out_lines.append(ln)
                 else:
-                    fa = translate_text_to_persian(
-                        s, src_lang=src_code, engine_mode=eng_mode,
-                        api_key=api_key, api_base=api_base, model_name=model_name
-                    )
+                    if eng_mode == "gemini" and api_key.strip():
+                        fa = translate_text_with_gemini(s, api_key=api_key, model_name=model_name)
+                    else:
+                        fa = translate_text_to_persian(
+                            s, src_lang=src_code, engine_mode=eng_mode,
+                            api_key=api_key, api_base=api_base, model_name=model_name
+                        )
                     out_lines.append(fa)
                 prog.progress((i + 1) / len(lines))
 

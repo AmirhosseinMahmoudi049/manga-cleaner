@@ -8,3 +8,4 @@ venv/
 *.pth
 .DS_Store
 *.log
+.gemini_key
