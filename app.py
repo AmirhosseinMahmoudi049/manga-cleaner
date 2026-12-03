@@ -973,11 +973,13 @@ elif mode.startswith("🌍"):
             tr_res = st.session_state["tr_pages_result"]
             bilingual_lines = []
             fa_only_lines = []
+            per_page_txts = []
 
             for pg_idx, pg in enumerate(tr_res):
                 st.markdown(f"### 📄 `{pg['file']}` ({len(pg['rows'])} دیالوگ)")
                 bilingual_lines.append(f"=== {pg['file']} ===")
                 fa_only_lines.append(f"=== {pg['file']} ===")
+                pg_fa_lines = []
                 if not pg["rows"]:
                     st.caption("متنی در این صفحه یافت نشد.")
                 for r_idx, row in enumerate(pg["rows"], 1):
@@ -988,14 +990,28 @@ elif mode.startswith("🌍"):
                         edited_fa = st.text_input(f"ترجمه فارسی [{r_idx}]", value=row["fa"], key=f"tr_f_{pg_idx}_{r_idx}")
                     bilingual_lines.append(f"[{r_idx}] {row['orig']}\n    -> {edited_fa}")
                     fa_only_lines.append(f"[{r_idx}] {edited_fa}")
+                    pg_fa_lines.append(edited_fa)
+
+                base_pg = os.path.splitext(pg["file"])[0]
+                pg_txt_name = f"{base_pg}_fa.txt"
+                pg_txt_body = "\n".join(pg_fa_lines)
+                per_page_txts.append((pg_txt_name, pg_txt_body))
+
+                st.download_button(
+                    f"⬇️ دانلود ترجمه فارسی فقط همین عکس ({pg_txt_name})",
+                    data=pg_txt_body.encode("utf-8"),
+                    file_name=pg_txt_name,
+                    mime="text/plain",
+                    key=f"dl_tr_pg_{pg_idx}"
+                )
                 bilingual_lines.append("")
                 fa_only_lines.append("")
                 st.markdown("---")
 
-            d1, d2 = st.columns(2)
+            d1, d2, d3, d4 = st.columns(4)
             with d1:
                 st.download_button(
-                    "⬇️ دانلود ترجمه فارسی (translated_fa.txt)",
+                    "⬇️ فایل یکپارچه فارسی",
                     data="\n".join(fa_only_lines).encode("utf-8"),
                     file_name="translated_fa.txt",
                     mime="text/plain",
@@ -1003,12 +1019,32 @@ elif mode.startswith("🌍"):
                 )
             with d2:
                 st.download_button(
-                    "⬇️ دانلود فایل دوزبانه (bilingual_script.txt)",
+                    "⬇️ فایل دوزبانه",
                     data="\n".join(bilingual_lines).encode("utf-8"),
                     file_name="bilingual_script.txt",
                     mime="text/plain",
                     key="dl_tr_bi"
                 )
+            with d3:
+                zip_tr = io.BytesIO()
+                with zipfile.ZipFile(zip_tr, "w", zipfile.ZIP_DEFLATED) as zf:
+                    for tname_p, tbody_p in per_page_txts:
+                        zf.writestr(tname_p, tbody_p.encode("utf-8"))
+                st.download_button(
+                    "📦 زیپ تکست‌های جداگانه",
+                    data=zip_tr.getvalue(),
+                    file_name="per_page_translations.zip",
+                    mime="application/zip",
+                    key="dl_tr_zip_sep"
+                )
+            with d4:
+                if st.button("💾 ذخیره جداگانه در دسکتاپ", key="save_tr_sep_desk", width="stretch"):
+                    tr_out_dir = os.path.expanduser("~/Desktop/Manga_Translations_Output")
+                    os.makedirs(tr_out_dir, exist_ok=True)
+                    for tname_p, tbody_p in per_page_txts:
+                        with open(os.path.join(tr_out_dir, tname_p), "w", encoding="utf-8") as fout:
+                            fout.write(tbody_p)
+                    st.success(f"✅ {len(per_page_txts)} فایل تکست در `{tr_out_dir}` ذخیره شد!")
 
     # --- SUBMODE C: Raw Text or Script File ---
     else:
